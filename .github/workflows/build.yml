@@ -1,4 +1,4 @@
-# Builds the NooDS core for iOS with two patches and puts it into the official
+# Builds the NooDS core for iOS with a patch and puts it into the official
 # RetroArch 1.22.2 IPA, ready to install. No Mac needed: this runs on GitHub's
 # free Mac machines (free on public repos).
 #
@@ -8,6 +8,10 @@
 # - New "Fast-Forward Frameskip" option: while fast-forwarding, NooDS skips
 #   drawing the frames you would never see, so high res doesn't slow
 #   fast-forward down. Normal speed is not touched.
+# - New "Widescreen Cheat Mode" option, for use with a widescreen cheat: the
+#   screens become 16:9, the 3D is stretched to fill them, and the 2D (text
+#   boxes, menus, touch screen) stays its normal shape in the middle. The game
+#   itself is not changed. Off by default; when off, nothing is different.
 # The full patch is in the step below.
 #
 # Runs on every push, or from Actions > this workflow > Run workflow.
@@ -45,15 +49,23 @@ jobs:
           git -C noods-src checkout --quiet "$NOODS_COMMIT"
           git -C noods-src log -1 --format='%H %s'
 
-      - name: Apply high-res 3D + fast-forward frameskip patch
+      - name: Apply the patch (high-res 3D, fast-forward frameskip, widescreen cheat mode)
         shell: bash
         run: |
           cat > noods.patch <<'PATCH'
           diff --git a/src/gpu.cpp b/src/gpu.cpp
-          index f025844..3b13b91 100644
+          index f025844..b1921a4 100644
           --- a/src/gpu.cpp
           +++ b/src/gpu.cpp
-          @@ -92,6 +92,19 @@ uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
+          @@ -40,6 +40,7 @@ Gpu::~Gpu() {
+                   Buffers &buffers = framebuffers.front();
+                   delete[] buffers.framebuffer;
+                   delete[] buffers.hiRes3D;
+          +        delete[] buffers.wsFramebuffer;
+                   framebuffers.pop();
+               }
+           }
+          @@ -92,6 +93,19 @@ uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
                return BIT(15) | (b << 10) | (g << 5) | r;
            }
            
@@ -73,7 +85,7 @@ jobs:
            bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
                // Check if a new frame is ready
                if (!ready.load())
-          @@ -99,24 +112,15 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+          @@ -99,24 +113,15 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
            
                // Get the next queued buffers
                Buffers &buffers = framebuffers.front();
@@ -104,7 +116,7 @@ jobs:
                }
                else if (core->gbaMode) {
                    int offset = (powCnt1 & BIT(15)) ? 0 : (256 * 192); // Display swap
-          @@ -126,72 +130,50 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+          @@ -126,83 +131,134 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
                    // The DS draws the GBA screen by capturing it to alternating VRAM blocks and then displaying that
                    // While not used officially, it's possible to copy images into VRAM before entering GBA mode to use as a border
                    // Output the GBA frame, centered, with the current VRAM border around it
@@ -160,11 +172,91 @@ jobs:
           -                            out[i + 512] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
           -                            value2 = buffers.hiRes3D[(i + 513) % (256 * 192 * 4)];
           -                            out[i + 513] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
-          -                        }
-          -                        else {
+          +    else if (Settings::widescreen2D) {
+          +        // Output the full frame in RGB8 format, with widescreen (342-pixel-wide) screens
+          +        // Engine A's screen uses its widescreen image, with any high-res 3D stretched across it the same way
+          +        // Other screens are shown at their normal shape in the middle, with black sides
+          +        const int width = Gpu2D::WS_WIDTH, margin = Gpu2D::WS_MARGIN;
+          +        int stride = width * scale;
+          +        int s3 = buffers.hiRes3D ? buffers.scale3D : 0;
+          +        int stride3 = 256 * s3;
+          +        uint32_t black = rgb6ToRgb8(0);
+          +
+          +        // Work out where each output column lands in the high-res 3D when it's stretched across the screen
+          +        static int x3Map[Gpu2D::WS_WIDTH * Gpu3DRenderer::MAX_SCALE];
+          +        if (s3) {
+          +            for (int x = 0; x < width * scale; x++)
+          +                x3Map[x] = x * s3 * 256 / (width * scale);
+          +        }
+          +
+          +        for (int screen = 0; screen < 2; screen++) {
+          +            uint32_t *base = &out[screen * width * 192 * scale * scale];
+          +
+          +            if (buffers.wsFramebuffer && screen == buffers.wsScreen) {
+          +                for (int y = 0; y < 192; y++) {
+          +                    for (int x = 0; x < width; x++) {
+          +                        uint32_t value = buffers.wsFramebuffer[y * width + x];
+          +                        uint32_t *block = &base[(y * scale) * stride + x * scale];
+          +
+          +                        if (s3 && (value & BIT(26))) { // 3D
+          +                            // Stretch the high-res 3D across the screen, the same way as the native 3D
+          +                            for (int sy = 0; sy < scale; sy++) {
+          +                                int y3 = (y * scale + sy) * s3 / scale;
+          +                                for (int sx = 0; sx < scale; sx++) {
+          +                                    uint32_t value2 = buffers.hiRes3D[y3 * stride3 + x3Map[x * scale + sx]];
+          +                                    block[sy * stride + sx] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+          +                                }
+          +                            }
+                                   }
+                                   else {
           -                            uint32_t color = rgb6ToRgb8(value);
           -                            out[i + 0] = out[i + 1] = color;
           -                            out[i + 512] = out[i + 513] = color;
+          +                            fillBlock(block, stride, scale, rgb6ToRgb8(value));
+                                   }
+                               }
+                           }
+                       }
+                       else {
+          -                // Even when 3D isn't enabled, draw the screens upscaled for consistency
+          -                for (int y = 0; y < 192 * 2; y++) {
+          -                    uint32_t *line = &out[y * 256 * 4];
+          -                    for (int x = 0; x < 256; x++)
+          -                        line[x * 2] = line[x * 2 + 1] = rgb6ToRgb8(buffers.framebuffer[y * 256 + x]);
+          -                    memcpy(&line[256 * 2], line, 256 * 8);
+          +                for (int y = 0; y < 192 * scale; y++) {
+          +                    for (int x = 0; x < margin * scale; x++) {
+          +                        base[y * stride + x] = black;
+          +                        base[y * stride + (width - margin) * scale + x] = black;
+          +                    }
+          +                }
+          +
+          +                for (int y = 0; y < 192; y++) {
+          +                    for (int x = 0; x < 256; x++) {
+          +                        uint32_t value = buffers.framebuffer[screen * 256 * 192 + y * 256 + x];
+          +                        uint32_t *block = &base[(y * scale) * stride + (margin + x) * scale];
+          +
+          +                        if (s3 && (value & BIT(26))) { // 3D (without a widescreen image, such as right after enabling it)
+          +                            for (int sy = 0; sy < scale; sy++) {
+          +                                int y3 = (y * scale + sy) * s3 / scale;
+          +                                for (int sx = 0; sx < scale; sx++) {
+          +                                    uint32_t value2 = buffers.hiRes3D[y3 * stride3 + (x * scale + sx) * s3 / scale];
+          +                                    block[sy * stride + sx] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+          +                                }
+          +                            }
+          +                        }
+          +                        else {
+          +                            fillBlock(block, stride, scale, rgb6ToRgb8(value));
+          +                        }
+          +                    }
+                           }
+                       }
+                   }
+          -        else {
+          -            // Draw to a native resolution buffer
+          -            for (int i = 0; i < 256 * 192 * 2; i++)
+          -                out[i] = rgb6ToRgb8(buffers.framebuffer[i]);
+          +    }
           +    else if (scale > 1) {
           +        // Output the full frame in RGB8 format, upscaled
           +        // Replace any 3D pixels with high-res output if there is some; even without it, upscale for consistency
@@ -185,49 +277,38 @@ jobs:
           +                        for (int sx = 0; sx < scale; sx++) {
           +                            uint32_t value2 = buffers.hiRes3D[y3 * stride3 + (x * scale + sx) * s3 / scale];
           +                            block[sy * stride + sx] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
-                                   }
-                               }
-                           }
-          -            }
-          -            else {
-          -                // Even when 3D isn't enabled, draw the screens upscaled for consistency
-          -                for (int y = 0; y < 192 * 2; y++) {
-          -                    uint32_t *line = &out[y * 256 * 4];
-          -                    for (int x = 0; x < 256; x++)
-          -                        line[x * 2] = line[x * 2 + 1] = rgb6ToRgb8(buffers.framebuffer[y * 256 + x]);
-          -                    memcpy(&line[256 * 2], line, 256 * 8);
+          +                        }
+          +                    }
+          +                }
           +                else {
           +                    fillBlock(block, stride, scale, rgb6ToRgb8(value));
-                           }
-                       }
+          +                }
+          +            }
                    }
-          -        else {
-          -            // Draw to a native resolution buffer
-          -            for (int i = 0; i < 256 * 192 * 2; i++)
-          -                out[i] = rgb6ToRgb8(buffers.framebuffer[i]);
-          -        }
-          +    }
+               }
           +    else {
           +        // Draw to a native resolution buffer
           +        for (int i = 0; i < 256 * 192 * 2; i++)
           +            out[i] = rgb6ToRgb8(buffers.framebuffer[i]);
-               }
+          +    }
            
                // Free the used buffers
-          @@ -200,9 +182,9 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+               delete[] buffers.framebuffer;
+               delete[] buffers.hiRes3D;
+          +    delete[] buffers.wsFramebuffer;
            
                if (Settings::screenGhost) {
                    // Get the size of the output framebuffer
           -        static uint32_t prev[256 * 192 * 8];
           -        uint32_t width = (gbaCrop ? 240 : 256) << (Settings::highRes3D || Settings::screenFilter == 1);
           -        uint32_t height = (gbaCrop ? 160 : (192 * 2)) << (Settings::highRes3D || Settings::screenFilter == 1);
-          +        static uint32_t prev[256 * 192 * 2 * Gpu3DRenderer::MAX_SCALE * Gpu3DRenderer::MAX_SCALE];
-          +        uint32_t width = (gbaCrop ? 240 : 256) * scale;
+          +        static uint32_t prev[Gpu2D::WS_WIDTH * 192 * 2 * Gpu3DRenderer::MAX_SCALE * Gpu3DRenderer::MAX_SCALE];
+          +        uint32_t width = (gbaCrop ? 240 : ((!core->gbaMode && Settings::widescreen2D) ? Gpu2D::WS_WIDTH : 256)) * scale;
           +        uint32_t height = (gbaCrop ? 160 : (192 * 2)) * scale;
                    uint32_t size = width * height;
            
                    // Blend output with the previous frame if ghosting is enabled
-          @@ -293,6 +275,10 @@ void Gpu::gbaScanline308() {
+          @@ -293,6 +349,10 @@ void Gpu::gbaScanline308() {
                    if (frames++ >= Settings::frameskip)
                        frames = 0;
            
@@ -238,7 +319,7 @@ jobs:
                    // Stop execution here in case the frontend needs to do things
                    core->endFrame();
                    break;
-          @@ -388,13 +374,13 @@ void Gpu::scanline256() {
+          @@ -388,13 +448,13 @@ void Gpu::scanline256() {
                        switch ((dispCapCnt & 0x60000000) >> 29) { // Capture source
                        case 0: { // Source A
                            // Choose from 2D engine A or the 3D engine
@@ -255,7 +336,7 @@ jobs:
                            break;
                        }
            
-          @@ -422,9 +408,9 @@ void Gpu::scanline256() {
+          @@ -422,9 +482,9 @@ void Gpu::scanline256() {
                            }
            
                            // Choose from 2D engine A or the 3D engine
@@ -267,7 +348,7 @@ jobs:
            
                            // Get the VRAM source address for the current scanline
                            uint32_t readOffset = ((dispCapCnt & 0x0C000000) >> 11) + vCount * width * 2;
-          @@ -436,7 +422,7 @@ void Gpu::scanline256() {
+          @@ -436,7 +496,7 @@ void Gpu::scanline256() {
                            // Copy a scanline to memory
                            for (int i = 0; i < width; i++) {
                                // Get colors from the two sources
@@ -276,9 +357,17 @@ jobs:
                                uint16_t c2 = core->memory.read<uint16_t>(0, base + ((readOffset + i * 2) & 0x1FFFF));
            
                                // Blend the color values
-          @@ -528,9 +514,14 @@ void Gpu::scanline355() {
+          @@ -527,10 +587,22 @@ void Gpu::scanline355() {
+                           memset(buffers.framebuffer, 0, 256 * 192 * 2 * sizeof(uint32_t));
                        }
            
+          +            // Copy engine A's widescreen image too if it's being drawn, and note which screen it's on
+          +            if (Settings::widescreen2D && (powCnt1 & BIT(0))) {
+          +                buffers.wsFramebuffer = new uint32_t[Gpu2D::WS_WIDTH * 192];
+          +                memcpy(buffers.wsFramebuffer, core->gpu2D[0].getWsFramebuffer(), Gpu2D::WS_WIDTH * 192 * sizeof(uint32_t));
+          +                buffers.wsScreen = (powCnt1 & BIT(15)) ? 0 : 1;
+          +            }
+          +
                        // Copy the upscaled 3D output to a new buffer if enabled
           -            if (Settings::highRes3D && (core->gpu2D[0].readDispCnt() & BIT(3))) {
           -                buffers.hiRes3D = new uint32_t[256 * 192 * 4];
@@ -294,7 +383,7 @@ jobs:
                            buffers.top3D = (powCnt1 & BIT(15));
                        }
            
-          @@ -545,6 +536,10 @@ void Gpu::scanline355() {
+          @@ -545,6 +617,10 @@ void Gpu::scanline355() {
                    if (frames++ >= Settings::frameskip)
                        frames = 0;
            
@@ -306,7 +395,7 @@ jobs:
                    core->actionReplay.applyCheats();
                    core->endFrame();
           diff --git a/src/gpu.h b/src/gpu.h
-          index 3130752..ae2934a 100644
+          index 3130752..50e26f8 100644
           --- a/src/gpu.h
           +++ b/src/gpu.h
           @@ -39,6 +39,8 @@ public:
@@ -318,15 +407,18 @@ jobs:
                void invalidate3D() { dirty3D |= BIT(0); }
            
                void gbaScanline240();
-          @@ -61,6 +63,7 @@ private:
+          @@ -61,7 +63,10 @@ private:
                struct Buffers {
                    uint32_t *framebuffer = nullptr;
                    uint32_t *hiRes3D = nullptr;
           +        int scale3D = 1;
                    bool top3D = false;
+          +        uint32_t *wsFramebuffer = nullptr;
+          +        int wsScreen = 0;
                };
            
-          @@ -73,6 +76,7 @@ private:
+               std::queue<Buffers> framebuffers;
+          @@ -73,6 +78,7 @@ private:
                std::thread *thread = nullptr;
            
                int frames = 0;
@@ -335,10 +427,280 @@ jobs:
                bool displayCapture = false;
                uint8_t dirty3D = 0;
           diff --git a/src/gpu_2d.cpp b/src/gpu_2d.cpp
-          index 13cb40a..f83a523 100644
+          index 13cb40a..c877701 100644
           --- a/src/gpu_2d.cpp
           +++ b/src/gpu_2d.cpp
-          @@ -485,14 +485,14 @@ void Gpu2D::drawObjPixel(int line, int x, uint32_t pixel, int8_t priority) {
+          @@ -83,6 +83,10 @@ void Gpu2D::loadState(MemFile &file) {
+               fread(&masterBright, sizeof(masterBright), 1, file);
+           }
+           
+          +// Definitions for the widescreen constants, in case they're used by reference (needed before C++17)
+          +const int Gpu2D::WS_WIDTH;
+          +const int Gpu2D::WS_MARGIN;
+          +
+           uint32_t Gpu2D::rgb5ToRgb6(uint32_t color) {
+               // Convert an RGB5 value to an RGB6 value (the way the 2D engine does it)
+               // Also keep the extra bits because some of them are used to keep track of stuff
+          @@ -234,47 +238,42 @@ void Gpu2D::drawScanline(int line) {
+               }
+           
+               // Draw the background layers depending on the BG mode
+          -    switch (uint8_t mode = (dispCnt & 0x7)) {
+          +    uint8_t mode = (dispCnt & 0x7);
+          +    switch (mode) {
+               case 0:
+                   if (dispCnt & BIT(11)) drawText<0>(3, line);
+                   if (dispCnt & BIT(10)) drawText<0>(2, line);
+                   if (dispCnt & BIT(9)) drawText<0>(1, line);
+          -        if (dispCnt & BIT(8)) drawText<0>(0, line);
+                   break;
+           
+               case 1:
+                   if (dispCnt & BIT(11)) drawAffine<0>(3, line);
+                   if (dispCnt & BIT(10)) drawText<0>(2, line);
+                   if (dispCnt & BIT(9)) drawText<0>(1, line);
+          -        if (dispCnt & BIT(8)) drawText<0>(0, line);
+                   break;
+           
+               case 2:
+                   if (dispCnt & BIT(11)) drawAffine<0>(3, line);
+                   if (dispCnt & BIT(10)) drawAffine<0>(2, line);
+                   if (dispCnt & BIT(9)) drawText<0>(1, line);
+          -        if (dispCnt & BIT(8)) drawText<0>(0, line);
+                   break;
+           
+               case 3:
+                   if (dispCnt & BIT(11)) drawExtended(3, line);
+                   if (dispCnt & BIT(10)) drawText<0>(2, line);
+                   if (dispCnt & BIT(9)) drawText<0>(1, line);
+          -        if (dispCnt & BIT(8)) drawText<0>(0, line);
+                   break;
+           
+               case 4:
+                   if (dispCnt & BIT(11)) drawExtended(3, line);
+                   if (dispCnt & BIT(10)) drawAffine<0>(2, line);
+                   if (dispCnt & BIT(9)) drawText<0>(1, line);
+          -        if (dispCnt & BIT(8)) drawText<0>(0, line);
+                   break;
+           
+               case 5:
+                   if (dispCnt & BIT(11)) drawExtended(3, line);
+                   if (dispCnt & BIT(10)) drawExtended(2, line);
+                   if (dispCnt & BIT(9)) drawText<0>(1, line);
+          -        if (dispCnt & BIT(8)) drawText<0>(0, line);
+                   break;
+           
+               case 6:
+          @@ -286,6 +285,37 @@ void Gpu2D::drawScanline(int line) {
+                   break;
+               }
+           
+          +    // BG0 comes last in every mode that has it; it can be the 3D layer, which the widescreen output places differently
+          +    bool bg0 = (mode < 6) && (dispCnt & BIT(8));
+          +
+          +    if (Settings::widescreen2D && engine == 0) {
+          +        // Widescreen output (for widescreen cheats): compose the line a second time, with the 3D taken from
+          +        // where it lands when stretched across the wider screen, and the 2D left where it is in the middle
+          +        // Save the layers first, since display capture and the normal output still need the normal composition
+          +        uint32_t savedLayers[2][256];
+          +        int8_t savedPriorities[2][256], savedBlendBits[2][256];
+          +        memcpy(savedLayers, layers, sizeof(layers));
+          +        memcpy(savedPriorities, priorities, sizeof(priorities));
+          +        memcpy(savedBlendBits, blendBits, sizeof(blendBits));
+          +
+          +        if (bg0) {
+          +            wsSampling = true;
+          +            drawText<0>(0, line);
+          +            wsSampling = false;
+          +        }
+          +        composeLine(line, &wsFramebuffer[line * WS_WIDTH + WS_MARGIN]);
+          +        drawWsMargins(line, bg0);
+          +
+          +        memcpy(layers, savedLayers, sizeof(layers));
+          +        memcpy(priorities, savedPriorities, sizeof(priorities));
+          +        memcpy(blendBits, savedBlendBits, sizeof(blendBits));
+          +    }
+          +
+          +    if (bg0) drawText<0>(0, line);
+          +    composeLine(line, &framebuffer[line * 256]);
+          +}
+          +
+          +void Gpu2D::composeLine(int line, uint32_t *out) {
+               // Blend the layers to form the final image
+               for (int mode = (bldCnt >> 6) & 0x3, i = 0; i < 256; i++) {
+                   // Check if blending can/should be performed
+          @@ -377,17 +407,17 @@ void Gpu2D::drawScanline(int line) {
+               switch ((dispCnt >> 16) & 0x3) { // Display mode
+               case 0: // Display off
+                   // Fill the display with white
+          -        memset(&framebuffer[line * 256], 0xFF, 256 * sizeof(uint32_t));
+          +        memset(out, 0xFF, 256 * sizeof(uint32_t));
+                   break;
+           
+               case 1: // Layers
+          -        memcpy(&framebuffer[line * 256], layers[0], 256 * sizeof(uint32_t));
+          +        memcpy(out, layers[0], 256 * sizeof(uint32_t));
+                   break;
+           
+               case 2: // VRAM display
+                   // Draw raw bitmap data from a VRAM block
+                   for (uint32_t addr = 0x6800000 + ((dispCnt >> 1) & 0x60000) + line * 256 * 2, i = 0; i < 256; i++)
+          -            framebuffer[line * 256 + i] = rgb5ToRgb6(core->memory.read<uint16_t>(0, addr + i * 2));
+          +            out[i] = rgb5ToRgb6(core->memory.read<uint16_t>(0, addr + i * 2));
+                   break;
+           
+               case 3: // Main memory display
+          @@ -396,11 +426,16 @@ void Gpu2D::drawScanline(int line) {
+               }
+           
+               // Apply master brightness (DS-only, 18-bit)
+          +    applyMasterBright(out, 256);
+          +}
+          +
+          +void Gpu2D::applyMasterBright(uint32_t *pixels, int count) {
+          +    // Apply master brightness to a run of pixels (DS-only, 18-bit)
+               switch ((masterBright >> 14) & 0x3) { // Mode
+               case 1: // Increase
+                   if (uint8_t factor = std::min(masterBright & 0x1F, 16)) {
+          -            for (int i = 0; i < 256; i++) {
+          -                uint32_t *pixel = &framebuffer[line * 256 + i];
+          +            for (int i = 0; i < count; i++) {
+          +                uint32_t *pixel = &pixels[i];
+                           uint8_t r = (*pixel >> 0) & 0x3F; r += (63 - r) * factor / 16;
+                           uint8_t g = (*pixel >> 6) & 0x3F; g += (63 - g) * factor / 16;
+                           uint8_t b = (*pixel >> 12) & 0x3F; b += (63 - b) * factor / 16;
+          @@ -411,8 +446,8 @@ void Gpu2D::drawScanline(int line) {
+           
+               case 2: // Decrease
+                   if (uint8_t factor = std::min(masterBright & 0x1F, 16)) {
+          -            for (int i = 0; i < 256; i++) {
+          -                uint32_t *pixel = &framebuffer[line * 256 + i];
+          +            for (int i = 0; i < count; i++) {
+          +                uint32_t *pixel = &pixels[i];
+                           uint8_t r = (*pixel >> 0) & 0x3F; r -= r * factor / 16;
+                           uint8_t g = (*pixel >> 6) & 0x3F; g -= g * factor / 16;
+                           uint8_t b = (*pixel >> 12) & 0x3F; b -= b * factor / 16;
+          @@ -423,6 +458,119 @@ void Gpu2D::drawScanline(int line) {
+               }
+           }
+           
+          +void Gpu2D::drawWsMargins(int line, bool bg0) {
+          +    // Draw the sides of a widescreen line, where only the 3D and the backdrop can be
+          +    // This follows the same blending rules as the rest of the line, with windows extended from the nearest screen edge
+          +    uint32_t *out = &wsFramebuffer[line * WS_WIDTH];
+          +    uint32_t backdrop = rgb5ToRgb6(U8TO16(palette, 0) & ~BIT(15));
+          +    uint32_t *data = (bg0 && (dispCnt & BIT(3))) ? core->gpu3DRenderer.getLine(line) : nullptr;
+          +    int scale = core->gpu3DRenderer.getScale();
+          +    int mode = (bldCnt >> 6) & 0x3;
+          +
+          +    for (int side = 0; side < 2; side++) {
+          +        int start = side ? (WS_MARGIN + 256) : 0;
+          +        int end = side ? WS_WIDTH : WS_MARGIN;
+          +
+          +        switch ((dispCnt >> 16) & 0x3) { // Display mode
+          +        case 0: // Display off
+          +            // Fill with white, like the rest of the line
+          +            for (int v = start; v < end; v++)
+          +                out[v] = 0xFFFFFFFF;
+          +            break;
+          +
+          +        case 1: { // Layers
+          +            // Get the window settings at the nearest screen edge; object windows don't reach the sides
+          +            uint8_t enabled = 0xFF;
+          +            if (dispCnt & 0xE000) { // Windows enabled
+          +                int x = side ? 255 : 0;
+          +                if ((dispCnt & BIT(13)) && winVFlag[0] && (x >= winX1[0] && x < winX2[0]) != winHFlip[0])
+          +                    enabled = winIn >> 0; // Window 0
+          +                else if ((dispCnt & BIT(14)) && winVFlag[1] && (x >= winX1[1] && x < winX2[1]) != winHFlip[1])
+          +                    enabled = winIn >> 8; // Window 1
+          +                else
+          +                    enabled = winOut >> 0; // Outside of windows
+          +            }
+          +
+          +            for (int v = start; v < end; v++) {
+          +                // Get the 3D pixel from where it lands when stretched across the wider screen, if 3D is shown here
+          +                uint32_t pixel = (data && (enabled & BIT(0))) ? data[(v * scale * 256) / WS_WIDTH] : 0;
+          +
+          +                if (pixel & 0xFC0000) { // 3D on top of the backdrop
+          +                    if (bldCnt & BIT(8 + 5)) { // Backdrop is blendable
+          +                        // Apply special alpha blending; if 3D alpha is max, skip blending so high-res 3D can be used
+          +                        uint8_t eva = ((pixel >> 18) & 0x3F) + 1;
+          +                        if (eva < 64) {
+          +                            uint8_t evb = 64 - eva;
+          +                            uint8_t r = std::min((((pixel >> 0) & 0x3F) * eva + ((backdrop >> 0) & 0x3F) * evb) / 64, 63U);
+          +                            uint8_t g = std::min((((pixel >> 6) & 0x3F) * eva + ((backdrop >> 6) & 0x3F) * evb) / 64, 63U);
+          +                            uint8_t b = std::min((((pixel >> 12) & 0x3F) * eva + ((backdrop >> 12) & 0x3F) * evb) / 64, 63U);
+          +                            pixel = (b << 12) | (g << 6) | r;
+          +                        }
+          +                    }
+          +                    else if (mode >= 2 && (bldCnt & BIT(0)) && (enabled & BIT(5)) && bldY) {
+          +                        // Apply brightness blending as a fallback
+          +                        uint8_t r = (pixel >> 0) & 0x3F;
+          +                        uint8_t g = (pixel >> 6) & 0x3F;
+          +                        uint8_t b = (pixel >> 12) & 0x3F;
+          +                        if (mode == 2) { // Brightness increase
+          +                            r += (63 - r) * bldY / 16;
+          +                            g += (63 - g) * bldY / 16;
+          +                            b += (63 - b) * bldY / 16;
+          +                        }
+          +                        else { // Brightness decrease
+          +                            r -= r * bldY / 16;
+          +                            g -= g * bldY / 16;
+          +                            b -= b * bldY / 16;
+          +                        }
+          +                        pixel = (b << 12) | (g << 6) | r;
+          +                    }
+          +                }
+          +                else { // Only the backdrop
+          +                    pixel = backdrop;
+          +                    if (mode != 0 && (bldCnt & BIT(5)) && !(mode == 1 && !(bldCnt & BIT(8 + 5))) && (enabled & BIT(5))) {
+          +                        uint8_t r = (pixel >> 0) & 0x3F;
+          +                        uint8_t g = (pixel >> 6) & 0x3F;
+          +                        uint8_t b = (pixel >> 12) & 0x3F;
+          +                        if (mode == 1) { // Alpha blending with itself
+          +                            uint8_t eva = std::min((bldAlpha >> 0) & 0x1F, 16);
+          +                            uint8_t evb = std::min((bldAlpha >> 8) & 0x1F, 16);
+          +                            r = std::min((r * eva + r * evb) / 16, 63);
+          +                            g = std::min((g * eva + g * evb) / 16, 63);
+          +                            b = std::min((b * eva + b * evb) / 16, 63);
+          +                            pixel = (b << 12) | (g << 6) | r;
+          +                        }
+          +                        else if (bldY) {
+          +                            if (mode == 2) { // Brightness increase
+          +                                r += (63 - r) * bldY / 16;
+          +                                g += (63 - g) * bldY / 16;
+          +                                b += (63 - b) * bldY / 16;
+          +                            }
+          +                            else { // Brightness decrease
+          +                                r -= r * bldY / 16;
+          +                                g -= g * bldY / 16;
+          +                                b -= b * bldY / 16;
+          +                            }
+          +                            pixel = (b << 12) | (g << 6) | r;
+          +                        }
+          +                    }
+          +                }
+          +                out[v] = pixel;
+          +            }
+          +            break;
+          +        }
+          +
+          +        default: // VRAM display, display FIFO
+          +            // These are bitmaps of the normal screen, so there's nothing to show at the sides
+          +            for (int v = start; v < end; v++)
+          +                out[v] = 0;
+          +            break;
+          +        }
+          +
+          +        // Apply master brightness, like the rest of the line
+          +        applyMasterBright(&out[start], end - start);
+          +    }
+          +}
+          +
+           void Gpu2D::drawBgPixel(int bg, int line, int x, uint32_t pixel) {
+               // Skip the pixel if it's in the bounds of a window that has its layer disabled
+               if (dispCnt & 0xE000) { // Windows enabled
+          @@ -485,14 +633,24 @@ void Gpu2D::drawObjPixel(int line, int x, uint32_t pixel, int8_t priority) {
            template <bool gbaMode> void Gpu2D::drawText(int bg, int line) {
                // If 3D is enabled, override BG0 in text mode
                if (!gbaMode && bg == 0 && (dispCnt & BIT(3))) {
@@ -347,6 +709,16 @@ jobs:
                    uint32_t *data = core->gpu3DRenderer.getLine(line);
           -        bool resShift = Settings::highRes3D;
           +        int scale = core->gpu3DRenderer.getScale();
+          +
+          +        if (wsSampling) {
+          +            // Widescreen output: take the 3D from where it lands when stretched across the wider screen
+          +            for (int i = 0; i < 256; i++) {
+          +                uint32_t value = data[((i + WS_MARGIN) * scale * 256) / WS_WIDTH];
+          +                if (value & 0xFC0000)
+          +                    drawBgPixel(bg, line, i, value);
+          +            }
+          +            return;
+          +        }
            
                    // Draw a scanline of 3D pixels
                    for (int i = 0; i < 256; i++)
@@ -356,6 +728,42 @@ jobs:
           +                drawBgPixel(bg, line, i, data[i * scale]);
                    return;
                }
+           
+          diff --git a/src/gpu_2d.h b/src/gpu_2d.h
+          index 86b4b95..b1d59cc 100644
+          --- a/src/gpu_2d.h
+          +++ b/src/gpu_2d.h
+          @@ -40,6 +40,12 @@ public:
+               uint32_t *getFramebuffer() { return framebuffer; }
+               uint32_t *getRawLine() { return layers[0]; }
+           
+          +    // Widescreen output (for widescreen cheats): a 16:9 screen with the 3D stretched across it
+          +    // and the 256-pixel-wide 2D kept at its normal shape in the middle
+          +    static const int WS_WIDTH = 342;
+          +    static const int WS_MARGIN = (WS_WIDTH - 256) / 2;
+          +    uint32_t *getWsFramebuffer() { return wsFramebuffer; }
+          +
+               uint32_t readDispCnt() { return dispCnt; }
+               uint16_t readBgCnt(int bg) { return bgCnt[bg]; }
+               uint16_t readWinIn() { return winIn; }
+          @@ -77,6 +83,8 @@ private:
+               uint8_t **extPalettes;
+           
+               uint32_t framebuffer[256 * 192] = {};
+          +    uint32_t wsFramebuffer[WS_WIDTH * 192] = {};
+          +    bool wsSampling = false;
+               uint32_t layers[2][256] = {};
+               int8_t priorities[2][256] = {};
+               int8_t blendBits[2][256] = {};
+          @@ -110,6 +118,9 @@ private:
+           
+               static uint32_t rgb5ToRgb6(uint32_t color);
+           
+          +    void composeLine(int line, uint32_t *out);
+          +    void applyMasterBright(uint32_t *pixels, int count);
+          +    void drawWsMargins(int line, bool bg0);
+               void drawBgPixel(int bg, int line, int x, uint32_t pixel);
+               void drawObjPixel(int line, int x, uint32_t pixel, int8_t priority);
            
           diff --git a/src/gpu_3d.cpp b/src/gpu_3d.cpp
           index 4b1a0aa..96d6862 100644
@@ -706,7 +1114,7 @@ jobs:
                uint16_t disp3DCnt = 0;
                uint16_t edgeColor[8] = {};
           diff --git a/src/libretro/libretro.cpp b/src/libretro/libretro.cpp
-          index 68f70b0..1ef2440 100644
+          index 68f70b0..8c6b4d8 100644
           --- a/src/libretro/libretro.cpp
           +++ b/src/libretro/libretro.cpp
           @@ -1,5 +1,6 @@
@@ -716,28 +1124,30 @@ jobs:
            #include <cstring>
            #include <chrono>
            #include <sstream>
-          @@ -65,6 +66,10 @@ static bool screenSwapped;
+          @@ -65,6 +66,11 @@ static bool screenSwapped;
            static bool swapScreens;
            static bool screenTouched;
            
           +static int ffFrameskipFps = 60; // fast-forward frameskip, 0 = disabled
+          +static bool widescreenOption = false; // widescreen cheat mode, applied in updateScreenLayout
           +static bool canDupe = false;
           +static std::chrono::steady_clock::duration ffDrawCost{}; // average time to run a frame that gets drawn
           +
            static auto cursorTimeout = 0;
            static auto cursorMovedAt = std::chrono::steady_clock::now();
            static bool cursorVisible = false;
-          @@ -291,7 +296,8 @@ static void initConfig()
+          @@ -291,7 +297,9 @@ static void initConfig()
                { "noods_arm7Hle", "ARM7 HLE; disabled|enabled" },
                { "noods_threaded2D", "Threaded 2D; enabled|disabled" },
                { "noods_threaded3D", "Threaded 3D; 1 Thread|2 Threads|3 Threads|4 Threads|Disabled" },
           -    { "noods_highRes3D", "High Resolution 3D; disabled|enabled" },
           +    { "noods_highRes3D", "High Resolution 3D; disabled|2x|3x|4x|5x|6x" },
           +    { "noods_ffFrameskip", "Fast-Forward Frameskip; 60 fps|30 fps|20 fps|15 fps|disabled" },
+          +    { "noods_widescreen", "Widescreen Cheat Mode; disabled|enabled" },
                { "noods_screenArrangement", "Screen Arrangement; Automatic|Vertical|Horizontal|Single Screen" },
                { "noods_screenRotation", "Screen Rotation; Normal|Rotated Left|Rotated Right" },
                { "noods_screenSizing", "Screen Sizing; Even|Enlarge Top|Enlarge Bottom" },
-          @@ -331,7 +337,17 @@ static void updateConfig()
+          @@ -331,7 +339,18 @@ static void updateConfig()
              Settings::arm7Hle = fetchVariableBool("noods_arm7Hle", false);
              Settings::threaded2D = fetchVariableBool("noods_threaded2D", true);
              Settings::threaded3D = fetchVariableEnum("noods_threaded3D", {"Disabled", "1 Thread", "2 Threads", "3 Threads", "4 Threads"}, 1);
@@ -753,10 +1163,23 @@ jobs:
           +    std::string ffFrameskip = fetchVariable("noods_ffFrameskip", "60 fps");
           +    ffFrameskipFps = std::max(atoi(ffFrameskip.c_str()), 0);
           +  }
+          +  widescreenOption = fetchVariableBool("noods_widescreen", false);
              Settings::screenFilter = fetchVariableEnum("noods_screenFilter", {"Nearest", "Upscaled", "Linear"});
              Settings::screenGhost = fetchVariableBool("noods_screenGhost", false);
              Settings::emulateAudio = fetchVariableBool("noods_emulateAudio", true);
-          @@ -415,8 +431,8 @@ static void updateScreenLayout()
+          @@ -360,6 +379,11 @@ static void updateScreenLayout()
+           {
+             int screenSizing = 0; int screenWidth = 0; int screenHeight = 0;
+           
+          +  // Widescreen cheat mode: 16:9 screens, with the 3D stretched across them and the 2D kept at its
+          +  // normal shape in the middle (for widescreen cheats, which draw a wider view into the normal 3D)
+          +  Settings::widescreen2D = widescreenOption && screenRotation == 0 && !gbaModeEnabled;
+          +  ScreenLayout::aspectRatio = Settings::widescreen2D ? 2 : 0;
+          +
+             if (screenArrangement == 1 && screenRotation && ScreenLayout::screenSizing)
+             {
+               screenSizing = ScreenLayout::screenSizing;
+          @@ -415,8 +439,8 @@ static void updateScreenLayout()
                touch.minHeight = touch.winHeight;
              }
            
@@ -767,7 +1190,7 @@ jobs:
            
              if (videoBufferSize != bsize)
              {
-          @@ -534,22 +550,73 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+          @@ -534,22 +558,77 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
              }
            }
            
@@ -778,7 +1201,10 @@ jobs:
           +// second of real time (never more than the display refresh rate). Emulation still runs
           +// every frame. Uses RETRO_ENVIRONMENT_GET_FASTFORWARDING (RetroArch 1.9+).
           +static bool ffShouldSkipNextFrame()
-          +{
+           {
+          -  bool shift = Settings::highRes3D || Settings::screenFilter == 1;
+          -  auto width = layout.minWidth << shift;
+          -  auto height = layout.minHeight << shift;
           +  static bool active = false;
           +  static std::chrono::steady_clock::time_point lastDraw;
           +  static std::chrono::steady_clock::duration period;
@@ -791,7 +1217,9 @@ jobs:
           +    active = false;
           +    return false;
           +  }
-          +
+           
+          -  static uint32_t buffer[256 * 192 * 8];
+          -  core->gpu.getFrame(buffer, renderGbaScreen);
           +  auto now = std::chrono::steady_clock::now();
           +
           +  if (!active)
@@ -819,17 +1247,16 @@ jobs:
           +}
           +
           +static bool renderVideo()
-           {
-          -  bool shift = Settings::highRes3D || Settings::screenFilter == 1;
-          -  auto width = layout.minWidth << shift;
-          -  auto height = layout.minHeight << shift;
+          +{
           +  int scale = Gpu::getOutputScale();
           +  auto width = layout.minWidth * scale;
           +  auto height = layout.minHeight * scale;
-           
-          -  static uint32_t buffer[256 * 192 * 8];
-          -  core->gpu.getFrame(buffer, renderGbaScreen);
-          +  static uint32_t buffer[256 * 192 * 2 * Gpu3DRenderer::MAX_SCALE * Gpu3DRenderer::MAX_SCALE];
+          +
+          +  // In widescreen cheat mode, each screen comes out 342 pixels wide instead of 256
+          +  bool widescreen = Settings::widescreen2D && !renderGbaScreen && !core->gbaMode;
+          +  int screenW = widescreen ? Gpu2D::WS_WIDTH : 256;
+          +
+          +  static uint32_t buffer[Gpu2D::WS_WIDTH * 192 * 2 * Gpu3DRenderer::MAX_SCALE * Gpu3DRenderer::MAX_SCALE];
           +  if (!core->gpu.getFrame(buffer, renderGbaScreen))
           +  {
           +    // No new frame (it was skipped while fast-forwarding), so repeat the last one
@@ -850,20 +1277,20 @@ jobs:
                  width
                );
              }
-          @@ -558,9 +625,9 @@ static void renderVideo()
+          @@ -558,9 +637,9 @@ static void renderVideo()
              {
                copyScreen(
                  &buffer[0], videoBuffer.data(),
           -      256 << shift, 192 << shift,
           -      layout.topX << shift, layout.topY << shift,
           -      layout.topWidth << shift, layout.topHeight << shift,
-          +      256 * scale, 192 * scale,
+          +      screenW * scale, 192 * scale,
           +      layout.topX * scale, layout.topY * scale,
           +      layout.topWidth * scale, layout.topHeight * scale,
                  width
                );
              }
-          @@ -568,10 +635,10 @@ static void renderVideo()
+          @@ -568,25 +647,40 @@ static void renderVideo()
              if (renderBotScreen)
              {
                copyScreen(
@@ -871,24 +1298,41 @@ jobs:
           -      256 << shift, 192 << shift,
           -      layout.botX << shift, layout.botY << shift,
           -      layout.botWidth << shift, layout.botHeight << shift,
-          +      &buffer[256 * 192 * scale * scale], videoBuffer.data(),
-          +      256 * scale, 192 * scale,
+          +      &buffer[screenW * 192 * scale * scale], videoBuffer.data(),
+          +      screenW * scale, 192 * scale,
           +      layout.botX * scale, layout.botY * scale,
           +      layout.botWidth * scale, layout.botHeight * scale,
                  width
                );
            
-          @@ -579,14 +646,15 @@ static void renderVideo()
+               if (showTouchCursor && cursorVisible)
                {
-                 drawCursor(
-                   videoBuffer.data(), touchX, touchY,
+          -      drawCursor(
+          -        videoBuffer.data(), touchX, touchY,
           -        layout.botX << shift, layout.botY << shift,
           -        layout.botWidth << shift, layout.botHeight << shift,
           -        layout.minWidth << shift, (layout.botWidth / 256) << shift
-          +        layout.botX * scale, layout.botY * scale,
-          +        layout.botWidth * scale, layout.botHeight * scale,
-          +        layout.minWidth * scale, (layout.botWidth / 256) * scale
-                 );
+          -      );
+          +      if (widescreen)
+          +      {
+          +        // The touch screen is shown at its normal shape in the middle of the wider screen
+          +        int k = layout.botHeight / 192;
+          +        drawCursor(
+          +          videoBuffer.data(), touchX, touchY,
+          +          (layout.botX + (layout.botWidth - 256 * k) / 2) * scale, layout.botY * scale,
+          +          256 * k * scale, layout.botHeight * scale,
+          +          layout.minWidth * scale, k * scale
+          +        );
+          +      }
+          +      else
+          +      {
+          +        drawCursor(
+          +          videoBuffer.data(), touchX, touchY,
+          +          layout.botX * scale, layout.botY * scale,
+          +          layout.botWidth * scale, layout.botHeight * scale,
+          +          layout.minWidth * scale, (layout.botWidth / 256) * scale
+          +        );
+          +      }
                }
              }
            
@@ -897,7 +1341,7 @@ jobs:
            }
            
            static void renderAudio()
-          @@ -720,8 +788,8 @@ void retro_get_system_av_info(retro_system_av_info* info)
+          @@ -720,8 +814,8 @@ void retro_get_system_av_info(retro_system_av_info* info)
              info->geometry.base_width = layout.minWidth;
              info->geometry.base_height = layout.minHeight;
            
@@ -908,7 +1352,7 @@ jobs:
              info->geometry.aspect_ratio = (float)touch.minWidth / (float)touch.minHeight;
            
              info->timing.fps = 32.0f * 1024.0f * 1024.0f / 560190.0f;
-          @@ -793,6 +861,9 @@ void retro_init(void)
+          @@ -793,6 +887,9 @@ void retro_init(void)
              enum retro_pixel_format xrgb888 = RETRO_PIXEL_FORMAT_XRGB8888;
              envCallback(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &xrgb888);
            
@@ -918,7 +1362,48 @@ jobs:
              micInterface.interface_version = RETRO_MICROPHONE_INTERFACE_VERSION;
              micAvailable = envCallback(RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE, &micInterface);
            
-          @@ -1021,9 +1092,13 @@ void retro_run(void)
+          @@ -958,6 +1055,14 @@ void retro_run(void)
+                 bool inScreenX = newX >= touch.botX && newX <= touch.botX + touch.botWidth;
+                 bool inScreenY = newY >= touch.botY && newY <= touch.botY + touch.botHeight;
+           
+          +      // In widescreen cheat mode, only the normal-shaped middle of the wider screen is the touch screen
+          +      int wsTouchX = 0;
+          +      if (Settings::widescreen2D && touch.botWidth > 0)
+          +      {
+          +        wsTouchX = (newX - touch.botX) * Gpu2D::WS_WIDTH / touch.botWidth - Gpu2D::WS_MARGIN;
+          +        inScreenX = inScreenX && wsTouchX >= 0 && wsTouchX <= 256;
+          +      }
+          +
+                 if (inScreenX && inScreenY)
+                 {
+                   touchScreen |= inputStateCallback(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT);
+          @@ -969,14 +1074,14 @@ void retro_run(void)
+                   lastMouseX = newX;
+                   lastMouseY = newY;
+           
+          -        pointerX = touch.getTouchX(newX, newY);
+          +        pointerX = Settings::widescreen2D ? wsTouchX : touch.getTouchX(newX, newY);
+                   pointerY = touch.getTouchY(newX, newY);
+                 }
+               }
+           
+               if (touchMode == "Joystick" || touchMode == "Auto")
+               {
+          -      auto speedX = (touch.botWidth / 40.0);
+          +      auto speedX = ((Settings::widescreen2D ? touch.botWidth * 256 / Gpu2D::WS_WIDTH : touch.botWidth) / 40.0);
+                 auto speedY = (touch.botHeight / 40.0);
+           
+                 float moveX = getAxisState(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
+          @@ -1004,7 +1109,7 @@ void retro_run(void)
+                 cursorMovedAt = std::chrono::steady_clock::now();
+               }
+           
+          -    touchX = clampValue(pointerX, 0, layout.botWidth);
+          +    touchX = clampValue(pointerX, 0, Settings::widescreen2D ? 256 : layout.botWidth);
+               touchY = clampValue(pointerY, 0, layout.botHeight);
+           
+               if (touchScreen)
+          @@ -1021,9 +1126,13 @@ void retro_run(void)
                }
              }
            
@@ -933,9 +1418,34 @@ jobs:
              renderAudio();
            }
            
+          diff --git a/src/settings.cpp b/src/settings.cpp
+          index a1c52e9..ca749d0 100644
+          --- a/src/settings.cpp
+          +++ b/src/settings.cpp
+          @@ -27,6 +27,7 @@ int Settings::frameskip = 0;
+           int Settings::threaded2D = 1;
+           int Settings::threaded3D = 1;
+           int Settings::highRes3D = 0;
+          +int Settings::widescreen2D = 0;
+           int Settings::screenGhost = 0;
+           int Settings::emulateAudio = 1;
+           int Settings::audio16Bit = 1;
+          diff --git a/src/settings.h b/src/settings.h
+          index f3e67a2..59457c8 100644
+          --- a/src/settings.h
+          +++ b/src/settings.h
+          @@ -40,6 +40,7 @@ public:
+               static int threaded2D;
+               static int threaded3D;
+               static int highRes3D;
+          +    static int widescreen2D;
+               static int screenGhost;
+               static int emulateAudio;
+               static int audio16Bit;
           PATCH
           git -C noods-src apply --ignore-whitespace --verbose "$PWD/noods.patch"
           grep -q noods_ffFrameskip noods-src/src/libretro/libretro.cpp
+          grep -q noods_widescreen noods-src/src/libretro/libretro.cpp
 
       - name: Build the core for iOS (arm64)
         shell: bash
@@ -949,6 +1459,7 @@ jobs:
           cat build-version.txt
           grep -q IOS build-version.txt || { echo "::error::not an iOS binary"; exit 1; }
           grep -aq noods_ffFrameskip noods_libretro_ios.dylib || { echo "::error::patch missing from binary"; exit 1; }
+          grep -aq noods_widescreen noods_libretro_ios.dylib || { echo "::error::widescreen option missing from binary"; exit 1; }
 
       - name: Package the core as a RetroArch framework
         shell: bash
@@ -1015,7 +1526,7 @@ jobs:
             echo
             echo "1. Download **$OUT** from Artifacts below."
             echo "2. Back up your saves, then install it the same way as before."
-            echo "3. In NooDS: Quick Menu > Core Options > High Resolution 3D (up to 6x) and Fast-Forward Frameskip."
+            echo "3. In NooDS: Quick Menu > Core Options > High Resolution 3D (up to 6x), Fast-Forward Frameskip, and Widescreen Cheat Mode (use it with a widescreen cheat)."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the IPA
