@@ -1,0 +1,1035 @@
+# Builds the NooDS core for iOS with two patches and puts it into the official
+# RetroArch 1.22.2 IPA, ready to install. No Mac needed: this runs on GitHub's
+# free Mac machines (free on public repos).
+#
+# What the patch does:
+# - High Resolution 3D goes up to 6x (stock NooDS stops at 2x). 1x and 2x
+#   look exactly the same as stock NooDS.
+# - New "Fast-Forward Frameskip" option: while fast-forwarding, NooDS skips
+#   drawing the frames you would never see, so high res doesn't slow
+#   fast-forward down. Normal speed is not touched.
+# The full patch is in the step below.
+#
+# Runs on every push, or from Actions > this workflow > Run workflow.
+name: Build NooDS high-res for iOS
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      retroarch:
+        description: "RetroArch IPA to put the core in (pick the one you have installed)"
+        type: choice
+        options:
+          - stable
+          - nightly
+        default: stable
+
+permissions:
+  contents: read
+
+env:
+  # jonian/libretro-noods commit the patch was made and tested against
+  NOODS_COMMIT: 9a2665306927ede64f4b5c109df79f4015607dbc
+  CHANNEL: ${{ inputs.retroarch || 'stable' }}
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Get NooDS source
+        shell: bash
+        run: |
+          git clone --filter=blob:none https://github.com/jonian/libretro-noods.git noods-src
+          git -C noods-src checkout --quiet "$NOODS_COMMIT"
+          git -C noods-src log -1 --format='%H %s'
+
+      - name: Apply high-res 3D + fast-forward frameskip patch
+        shell: bash
+        run: |
+          cat > noods.patch <<'PATCH'
+          diff --git a/src/gpu.cpp b/src/gpu.cpp
+          index f025844..3b13b91 100644
+          --- a/src/gpu.cpp
+          +++ b/src/gpu.cpp
+          @@ -92,6 +92,19 @@ uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
+               return BIT(15) | (b << 10) | (g << 5) | r;
+           }
+           
+          +int Gpu::getOutputScale() {
+          +    // Get the scale of output frames: the high-res 3D scale, or 2x for the upscaled screen filter
+          +    int scale = std::min(std::max(Settings::highRes3D + 1, 1), (int)Gpu3DRenderer::MAX_SCALE);
+          +    return std::max(scale, (Settings::screenFilter == 1) ? 2 : 1);
+          +}
+          +
+          +static inline void fillBlock(uint32_t *out, int stride, int scale, uint32_t color) {
+          +    // Fill a scale x scale block of output pixels with one color
+          +    for (int y = 0; y < scale; y++)
+          +        for (int x = 0; x < scale; x++)
+          +            out[y * stride + x] = color;
+          +}
+          +
+           bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+               // Check if a new frame is ready
+               if (!ready.load())
+          @@ -99,24 +112,15 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+           
+               // Get the next queued buffers
+               Buffers &buffers = framebuffers.front();
+          +    int scale = getOutputScale();
+           
+               if (gbaCrop) {
+                   // Output the frame in RGB8 format, cropped for GBA
+          -        if (Settings::highRes3D || Settings::screenFilter == 1) {
+          -            // GBA doesn't have 3D, but draw the screen upscaled for consistency
+          -            for (int y = 0; y < 160; y++) {
+          -                uint32_t *line = &out[y * 240 * 4];
+          -                for (int x = 0; x < 240; x++)
+          -                    line[x * 2] = line[x * 2 + 1] = rgb5ToRgb8(buffers.framebuffer[y * 256 + x]);
+          -                memcpy(&line[240 * 2], line, 240 * 8);
+          -            }
+          -        }
+          -        else {
+          -            // Draw to a native resolution buffer
+          -            for (int y = 0; y < 160; y++)
+          -                for (int x = 0; x < 240; x++)
+          -                    out[y * 240 + x] = rgb5ToRgb8(buffers.framebuffer[y * 256 + x]);
+          -        }
+          +        // GBA doesn't have 3D, but draw the screen upscaled for consistency
+          +        int stride = 240 * scale;
+          +        for (int y = 0; y < 160; y++)
+          +            for (int x = 0; x < 240; x++)
+          +                fillBlock(&out[(y * scale) * stride + x * scale], stride, scale, rgb5ToRgb8(buffers.framebuffer[y * 256 + x]));
+               }
+               else if (core->gbaMode) {
+                   int offset = (powCnt1 & BIT(15)) ? 0 : (256 * 192); // Display swap
+          @@ -126,72 +130,50 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+                   // The DS draws the GBA screen by capturing it to alternating VRAM blocks and then displaying that
+                   // While not used officially, it's possible to copy images into VRAM before entering GBA mode to use as a border
+                   // Output the GBA frame, centered, with the current VRAM border around it
+          -        if (Settings::highRes3D || Settings::screenFilter == 1) {
+          -            // GBA doesn't have 3D, but draw the screen upscaled for consistency
+          -            for (int y = 0; y < 192; y++) {
+          -                uint32_t *line = &out[offset * 4 + y * 256 * 4];
+          -                for (int x = 0; x < 256; x++)
+          -                    line[x * 2] = line[x * 2 + 1] = rgb5ToRgb8((x >= 8 && x < 248 && y >= 16 && y < 176) ? buffers.
+          -                        framebuffer[(y - 16) * 256 + x - 8] : core->memory.read<uint16_t>(0, base + (y * 256 + x) * 2));
+          -                memcpy(&line[256 * 2], line, 256 * 8);
+          -            }
+          -
+          -            // Clear the secondary display
+          -            memset(&out[(256 * 192 - offset) * 4], 0, 256 * 192 * 4 * sizeof(uint32_t));
+          -        }
+          -        else {
+          -            // Draw to a native resolution buffer
+          -            for (int y = 0; y < 192; y++)
+          -                for (int x = 0; x < 256; x++)
+          -                    out[offset + y * 256 + x] = rgb5ToRgb8((x >= 8 && x < 248 && y >= 16 && y < 176) ? buffers.
+          -                        framebuffer[(y - 16) * 256 + x - 8] : core->memory.read<uint16_t>(0, base + (y * 256 + x) * 2));
+          -
+          -            // Clear the secondary display
+          -            memset(&out[256 * 192 - offset], 0, 256 * 192 * sizeof(uint32_t));
+          -        }
+          +        // GBA doesn't have 3D, but draw the screen upscaled for consistency
+          +        int stride = 256 * scale;
+          +        uint32_t *screen = &out[offset * scale * scale];
+          +        for (int y = 0; y < 192; y++)
+          +            for (int x = 0; x < 256; x++)
+          +                fillBlock(&screen[(y * scale) * stride + x * scale], stride, scale, rgb5ToRgb8((x >= 8 && x < 248 && y >= 16 && y < 176) ?
+          +                    buffers.framebuffer[(y - 16) * 256 + x - 8] : core->memory.read<uint16_t>(0, base + (y * 256 + x) * 2)));
+          +
+          +        // Clear the secondary display
+          +        memset(&out[(256 * 192 - offset) * scale * scale], 0, 256 * 192 * scale * scale * sizeof(uint32_t));
+               }
+          -    else {
+          -        // Output the full frame in RGB8 format
+          -        if (Settings::highRes3D || Settings::screenFilter == 1) {
+          -            if (buffers.hiRes3D) {
+          -                // Draw the screens upscaled, replacing any 3D pixels with high-res output
+          -                for (int y = 0; y < 192 * 2; y++) {
+          -                    for (int x = 0; x < 256; x++) {
+          -                        uint32_t value = buffers.framebuffer[y * 256 + x];
+          -                        int i = (y * 2) * (256 * 2) + (x * 2);
+          -                        if (value & BIT(26)) { // 3D
+          -                            uint32_t value2 = buffers.hiRes3D[(i + 0) % (256 * 192 * 4)];
+          -                            out[i + 0] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+          -                            value2 = buffers.hiRes3D[(i + 1) % (256 * 192 * 4)];
+          -                            out[i + 1] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+          -                            value2 = buffers.hiRes3D[(i + 512) % (256 * 192 * 4)];
+          -                            out[i + 512] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+          -                            value2 = buffers.hiRes3D[(i + 513) % (256 * 192 * 4)];
+          -                            out[i + 513] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+          -                        }
+          -                        else {
+          -                            uint32_t color = rgb6ToRgb8(value);
+          -                            out[i + 0] = out[i + 1] = color;
+          -                            out[i + 512] = out[i + 513] = color;
+          +    else if (scale > 1) {
+          +        // Output the full frame in RGB8 format, upscaled
+          +        // Replace any 3D pixels with high-res output if there is some; even without it, upscale for consistency
+          +        int stride = 256 * scale;
+          +        int s3 = buffers.hiRes3D ? buffers.scale3D : 0;
+          +        int stride3 = 256 * s3;
+          +
+          +        for (int y = 0; y < 192 * 2; y++) {
+          +            for (int x = 0; x < 256; x++) {
+          +                uint32_t value = buffers.framebuffer[y * 256 + x];
+          +                uint32_t *block = &out[(y * scale) * stride + x * scale];
+          +
+          +                if (s3 && (value & BIT(26))) { // 3D
+          +                    // The 3D buffer holds a single screen, so map both screens onto it
+          +                    // Its scale only differs from the output's for a frame when the setting changes
+          +                    for (int sy = 0; sy < scale; sy++) {
+          +                        int y3 = ((y % 192) * scale + sy) * s3 / scale;
+          +                        for (int sx = 0; sx < scale; sx++) {
+          +                            uint32_t value2 = buffers.hiRes3D[y3 * stride3 + (x * scale + sx) * s3 / scale];
+          +                            block[sy * stride + sx] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+                                   }
+                               }
+                           }
+          -            }
+          -            else {
+          -                // Even when 3D isn't enabled, draw the screens upscaled for consistency
+          -                for (int y = 0; y < 192 * 2; y++) {
+          -                    uint32_t *line = &out[y * 256 * 4];
+          -                    for (int x = 0; x < 256; x++)
+          -                        line[x * 2] = line[x * 2 + 1] = rgb6ToRgb8(buffers.framebuffer[y * 256 + x]);
+          -                    memcpy(&line[256 * 2], line, 256 * 8);
+          +                else {
+          +                    fillBlock(block, stride, scale, rgb6ToRgb8(value));
+                           }
+                       }
+                   }
+          -        else {
+          -            // Draw to a native resolution buffer
+          -            for (int i = 0; i < 256 * 192 * 2; i++)
+          -                out[i] = rgb6ToRgb8(buffers.framebuffer[i]);
+          -        }
+          +    }
+          +    else {
+          +        // Draw to a native resolution buffer
+          +        for (int i = 0; i < 256 * 192 * 2; i++)
+          +            out[i] = rgb6ToRgb8(buffers.framebuffer[i]);
+               }
+           
+               // Free the used buffers
+          @@ -200,9 +182,9 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+           
+               if (Settings::screenGhost) {
+                   // Get the size of the output framebuffer
+          -        static uint32_t prev[256 * 192 * 8];
+          -        uint32_t width = (gbaCrop ? 240 : 256) << (Settings::highRes3D || Settings::screenFilter == 1);
+          -        uint32_t height = (gbaCrop ? 160 : (192 * 2)) << (Settings::highRes3D || Settings::screenFilter == 1);
+          +        static uint32_t prev[256 * 192 * 2 * Gpu3DRenderer::MAX_SCALE * Gpu3DRenderer::MAX_SCALE];
+          +        uint32_t width = (gbaCrop ? 240 : 256) * scale;
+          +        uint32_t height = (gbaCrop ? 160 : (192 * 2)) * scale;
+                   uint32_t size = width * height;
+           
+                   // Blend output with the previous frame if ghosting is enabled
+          @@ -293,6 +275,10 @@ void Gpu::gbaScanline308() {
+                   if (frames++ >= Settings::frameskip)
+                       frames = 0;
+           
+          +        // Also skip the next frame if the frontend asked to (fast-forward frameskip)
+          +        if (skipNext && frames == 0)
+          +            frames = 1;
+          +
+                   // Stop execution here in case the frontend needs to do things
+                   core->endFrame();
+                   break;
+          @@ -388,13 +374,13 @@ void Gpu::scanline256() {
+                       switch ((dispCapCnt & 0x60000000) >> 29) { // Capture source
+                       case 0: { // Source A
+                           // Choose from 2D engine A or the 3D engine
+          -                // In high-res mode, skip every other pixel when capturing 3D
+          +                // In high-res mode, skip the extra pixels when capturing 3D
+                           uint32_t *source = (dispCapCnt & BIT(24)) ? core->gpu3DRenderer.getLine(vCount) : core->gpu2D[0].getRawLine();
+          -                bool resShift = (Settings::highRes3D && (dispCapCnt & BIT(24)));
+          +                int scale = (dispCapCnt & BIT(24)) ? core->gpu3DRenderer.getScale() : 1;
+           
+                           // Copy a scanline to memory
+                           for (int i = 0; i < width; i++)
+          -                    core->memory.write<uint16_t>(0, base + ((writeOffset + i * 2) & 0x1FFFF), rgb6ToRgb5(source[i << resShift]));
+          +                    core->memory.write<uint16_t>(0, base + ((writeOffset + i * 2) & 0x1FFFF), rgb6ToRgb5(source[i * scale]));
+                           break;
+                       }
+           
+          @@ -422,9 +408,9 @@ void Gpu::scanline256() {
+                           }
+           
+                           // Choose from 2D engine A or the 3D engine
+          -                // In high-res mode, skip every other pixel when capturing 3D
+          +                // In high-res mode, skip the extra pixels when capturing 3D
+                           uint32_t *source = (dispCapCnt & BIT(24)) ? core->gpu3DRenderer.getLine(vCount) : core->gpu2D[0].getRawLine();
+          -                bool resShift = (Settings::highRes3D && (dispCapCnt & BIT(24)));
+          +                int scale = (dispCapCnt & BIT(24)) ? core->gpu3DRenderer.getScale() : 1;
+           
+                           // Get the VRAM source address for the current scanline
+                           uint32_t readOffset = ((dispCapCnt & 0x0C000000) >> 11) + vCount * width * 2;
+          @@ -436,7 +422,7 @@ void Gpu::scanline256() {
+                           // Copy a scanline to memory
+                           for (int i = 0; i < width; i++) {
+                               // Get colors from the two sources
+          -                    uint16_t c1 = rgb6ToRgb5(source[i << resShift]);
+          +                    uint16_t c1 = rgb6ToRgb5(source[i * scale]);
+                               uint16_t c2 = core->memory.read<uint16_t>(0, base + ((readOffset + i * 2) & 0x1FFFF));
+           
+                               // Blend the color values
+          @@ -528,9 +514,14 @@ void Gpu::scanline355() {
+                       }
+           
+                       // Copy the upscaled 3D output to a new buffer if enabled
+          -            if (Settings::highRes3D && (core->gpu2D[0].readDispCnt() & BIT(3))) {
+          -                buffers.hiRes3D = new uint32_t[256 * 192 * 4];
+          -                memcpy(buffers.hiRes3D, core->gpu3DRenderer.getLine(0), 256 * 192 * 4 * sizeof(uint32_t));
+          +            int s3 = core->gpu3DRenderer.getScale();
+          +            if (s3 > 1 && (core->gpu2D[0].readDispCnt() & BIT(3))) {
+          +                int w = 256 * s3, h = 192 * s3;
+          +                uint32_t *source = core->gpu3DRenderer.getLine(0);
+          +                buffers.hiRes3D = new uint32_t[w * h];
+          +                for (int y = 0; y < h; y++)
+          +                    memcpy(&buffers.hiRes3D[y * w], &source[y * Gpu3DRenderer::STRIDE], w * sizeof(uint32_t));
+          +                buffers.scale3D = s3;
+                           buffers.top3D = (powCnt1 & BIT(15));
+                       }
+           
+          @@ -545,6 +536,10 @@ void Gpu::scanline355() {
+                   if (frames++ >= Settings::frameskip)
+                       frames = 0;
+           
+          +        // Also skip the next frame if the frontend asked to (fast-forward frameskip)
+          +        if (skipNext && frames == 0)
+          +            frames = 1;
+          +
+                   // Apply cheats and stop execution in case the frontend needs to do things
+                   core->actionReplay.applyCheats();
+                   core->endFrame();
+          diff --git a/src/gpu.h b/src/gpu.h
+          index 3130752..ae2934a 100644
+          --- a/src/gpu.h
+          +++ b/src/gpu.h
+          @@ -39,6 +39,8 @@ public:
+               void loadState(MemFile &file);
+           
+               bool getFrame(uint32_t *out, bool gbaCrop);
+          +    static int getOutputScale();
+          +    void setSkipNextFrame(bool skip) { skipNext = skip; }
+               void invalidate3D() { dirty3D |= BIT(0); }
+           
+               void gbaScanline240();
+          @@ -61,6 +63,7 @@ private:
+               struct Buffers {
+                   uint32_t *framebuffer = nullptr;
+                   uint32_t *hiRes3D = nullptr;
+          +        int scale3D = 1;
+                   bool top3D = false;
+               };
+           
+          @@ -73,6 +76,7 @@ private:
+               std::thread *thread = nullptr;
+           
+               int frames = 0;
+          +    bool skipNext = false;
+               bool gbaBlock = true;
+               bool displayCapture = false;
+               uint8_t dirty3D = 0;
+          diff --git a/src/gpu_2d.cpp b/src/gpu_2d.cpp
+          index 13cb40a..f83a523 100644
+          --- a/src/gpu_2d.cpp
+          +++ b/src/gpu_2d.cpp
+          @@ -485,14 +485,14 @@ void Gpu2D::drawObjPixel(int line, int x, uint32_t pixel, int8_t priority) {
+           template <bool gbaMode> void Gpu2D::drawText(int bg, int line) {
+               // If 3D is enabled, override BG0 in text mode
+               if (!gbaMode && bg == 0 && (dispCnt & BIT(3))) {
+          -        // In high-res 3D mode, skip every other pixel
+          +        // In high-res 3D mode, skip the extra pixels
+                   uint32_t *data = core->gpu3DRenderer.getLine(line);
+          -        bool resShift = Settings::highRes3D;
+          +        int scale = core->gpu3DRenderer.getScale();
+           
+                   // Draw a scanline of 3D pixels
+                   for (int i = 0; i < 256; i++)
+          -            if (data[i << resShift] & 0xFC0000)
+          -                drawBgPixel(bg, line, i, data[i << resShift]);
+          +            if (data[i * scale] & 0xFC0000)
+          +                drawBgPixel(bg, line, i, data[i * scale]);
+                   return;
+               }
+           
+          diff --git a/src/gpu_3d.cpp b/src/gpu_3d.cpp
+          index 4b1a0aa..96d6862 100644
+          --- a/src/gpu_3d.cpp
+          +++ b/src/gpu_3d.cpp
+          @@ -17,6 +17,7 @@
+               along with NooDS. If not, see <https://www.gnu.org/licenses/>.
+           */
+           
+          +#include <algorithm>
+           #include <cstring>
+           #include "core.h"
+           
+          @@ -388,21 +389,24 @@ void Gpu3D::runCommands() {
+           
+           void Gpu3D::processVertices() {
+               // Scale the viewport based on the high-res 3D setting
+          -    bool resShift = Settings::highRes3D;
+          -    uint16_t x = viewport[0] << resShift;
+          -    uint16_t y = viewport[1] << resShift;
+          -    uint16_t w = viewport[2] << resShift;
+          -    uint16_t h = viewport[3] << resShift;
+          -    uint16_t xMask = (0x200 << resShift) - 1;
+          -    uint16_t yMask = (0x100 << resShift) - 1;
+          +    int64_t scale = std::min(std::max(Settings::highRes3D + 1, 1), (int)Gpu3DRenderer::MAX_SCALE);
+          +    int64_t x = viewport[0] * scale;
+          +    int64_t y = viewport[1] * scale;
+          +    int64_t w = viewport[2] * scale;
+          +    int64_t h = viewport[3] * scale;
+          +    int64_t xWrap = 0x200 * scale;
+          +    int64_t yWrap = 0x100 * scale;
+           
+               // Normalize and scale new vertices to the viewport
+               // X coordinates are 9-bit and Y coordinates are 8-bit; invalid viewports can cause wraparound
+          +    // Wrap with a positive modulo so non-power-of-2 scales wrap the same way the hardware masks do
+               // Z coordinates (and depth values in general) are 24-bit
+               for (int i = processCount; i < vertexCountIn; i++) {
+                   if (verticesIn[i].w != 0) {
+          -            verticesIn[i].x = (( (int64_t)verticesIn[i].x + verticesIn[i].w) * w / (verticesIn[i].w * 2) + x) & xMask;
+          -            verticesIn[i].y = ((-(int64_t)verticesIn[i].y + verticesIn[i].w) * h / (verticesIn[i].w * 2) + y) & yMask;
+          +            int64_t vx = ( (int64_t)verticesIn[i].x + verticesIn[i].w) * w / (verticesIn[i].w * 2) + x;
+          +            int64_t vy = (-(int64_t)verticesIn[i].y + verticesIn[i].w) * h / (verticesIn[i].w * 2) + y;
+          +            verticesIn[i].x = ((vx % xWrap) + xWrap) % xWrap;
+          +            verticesIn[i].y = ((vy % yWrap) + yWrap) % yWrap;
+                       verticesIn[i].z = (((((int64_t)verticesIn[i].z << 14) / verticesIn[i].w) + 0x3FFF) << 9);
+                   }
+               }
+          diff --git a/src/gpu_3d_renderer.cpp b/src/gpu_3d_renderer.cpp
+          index 224ce57..f0fa1ef 100644
+          --- a/src/gpu_3d_renderer.cpp
+          +++ b/src/gpu_3d_renderer.cpp
+          @@ -17,6 +17,7 @@
+               along with NooDS. If not, see <https://www.gnu.org/licenses/>.
+           */
+           
+          +#include <algorithm>
+           #include <cstring>
+           #include <vector>
+           
+          @@ -25,7 +26,7 @@
+           Gpu3DRenderer::Gpu3DRenderer(Core *core): core(core) {
+               // Mark the scanlines as ready to start
+               // This is mainly in case 3D is requested before the threads have a chance to start
+          -    for (int i = 0; i < 192 * 2; i++)
+          +    for (int i = 0; i < MAX_LINES; i++)
+                   ready[i].store(3);
+           }
+           
+          @@ -71,10 +72,11 @@ uint32_t Gpu3DRenderer::rgba5ToRgba6(uint32_t color) {
+           }
+           
+           uint32_t *Gpu3DRenderer::getLine(int line) {
+          -    // Get 2 lines when high-res is enabled, to ensure they're both finished
+          -    if (resShift) {
+          -        uint32_t *data = getLine1(line * 2);
+          -        getLine1(line * 2 + 1);
+          +    // Get all of a native line's high-res lines when high-res is enabled, to ensure they're all finished
+          +    if (resScale > 1) {
+          +        uint32_t *data = getLine1(line * resScale);
+          +        for (int i = 1; i < resScale; i++)
+          +            getLine1(line * resScale + i);
+                   return data;
+               }
+           
+          @@ -84,7 +86,7 @@ uint32_t *Gpu3DRenderer::getLine(int line) {
+           uint32_t *Gpu3DRenderer::getLine1(int line) {
+               // If a thread is falling behind, see if this thread can help out instead of waiting around
+               // Threads go back for the final pass after drawing their next scanline, so check 2 scanlines ahead
+          -    if (ready[line].load() < 3 && line + activeThreads * 2 < (192 << resShift)) {
+          +    if (ready[line].load() < 3 && line + activeThreads * 2 < 192 * resScale) {
+                   int next = line + activeThreads * 2;
+                   switch (ready[next].exchange(1)) {
+                   case 0:
+          @@ -108,15 +110,15 @@ uint32_t *Gpu3DRenderer::getLine1(int line) {
+           
+               // Wait until a scanline is ready, and then return it
+               while (ready[line].load() < 3) std::this_thread::yield();
+          -    return &framebuffer[0][line * 256 * 2];
+          +    return &framebuffer[0][line * STRIDE];
+           }
+           
+           void Gpu3DRenderer::drawScanline(int line) {
+               if (line == 0) {
+                   // Calculate the scanline bounds for each polygon
+                   for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
+          -            polygonTop[i] = 192 * 2;
+          -            polygonBot[i] = 0 * 2;
+          +            polygonTop[i] = MAX_LINES;
+          +            polygonBot[i] = 0;
+           
+                       _Polygon *polygon = &core->gpu3D.polygonsOut[i];
+                       for (int j = 0; j < polygon->size; j++) {
+          @@ -129,8 +131,8 @@ void Gpu3DRenderer::drawScanline(int line) {
+                       if (polygonTop[i] == polygonBot[i]) polygonBot[i]++;
+                   }
+           
+          -        // Update the resolution shift for the next frame
+          -        resShift = Settings::highRes3D;
+          +        // Update the resolution scale for the next frame
+          +        resScale = std::min(std::max(Settings::highRes3D + 1, 1), (int)MAX_SCALE);
+           
+                   // Clean up any existing threads
+                   for (size_t i = 0; i < threads.size(); i++) {
+          @@ -142,7 +144,7 @@ void Gpu3DRenderer::drawScanline(int line) {
+                   // Set up threaded 3D rendering if enabled
+                   if ((activeThreads = Settings::threaded3D & 0xF)) {
+                       // Mark the scanlines as not ready
+          -            for (int i = 0; i < (192 << resShift); i++)
+          +            for (int i = 0; i < 192 * resScale; i++)
+                           ready[i].store(0);
+           
+                       // Create threads to draw the scanlines
+          @@ -153,12 +155,13 @@ void Gpu3DRenderer::drawScanline(int line) {
+           
+               // Draw scanlines normally when threading is disabled
+               if (activeThreads == 0) {
+          -        if (resShift) {
+          -            // Draw two scanlines at a time when high-res is enabled
+          -            for (int i = line * 2; i < line * 2 + 2; i++) {
+          +        if (resScale > 1) {
+          +            // Draw all of a native line's high-res lines at once when high-res is enabled
+          +            int last = 192 * resScale - 1;
+          +            for (int i = line * resScale; i < (line + 1) * resScale; i++) {
+                           drawScanline1(i);
+                           if (i > 0) finishScanline(i - 1);
+          -                if (i == 383) finishScanline(383);
+          +                if (i == last) finishScanline(last);
+                       }
+                   }
+                   else {
+          @@ -174,7 +177,7 @@ void Gpu3DRenderer::drawThreaded(int thread) {
+               // Draw the 3D scanlines in a threaded sequence
+               // The amount of scanlines skipped per thread depends on the number of active threads
+               // Together, they render the entire 3D image
+          -    int i, end = 192 << resShift;
+          +    int i, end = 192 * resScale;
+               for (i = thread; i < end; i += activeThreads) {
+                   switch (ready[i].exchange(1)) {
+                   case 0:
+          @@ -204,7 +207,7 @@ void Gpu3DRenderer::drawThreaded(int thread) {
+               int prev = i - activeThreads;
+           
+               // Wait for this thread's final scanline and its surrounding scanlines to be drawn
+          -    while (ready[prev - 1].load() < 2 || ready[prev].load() < 2 || (prev < 191 && ready[prev + 1].load() < 2))
+          +    while (ready[prev - 1].load() < 2 || ready[prev].load() < 2 || (prev < end - 1 && ready[prev + 1].load() < 2))
+                   std::this_thread::yield();
+           
+               // Finish this thread's final scanline
+          @@ -221,7 +224,7 @@ void Gpu3DRenderer::drawScanline1(int line) {
+                   (0x3F << 15) | (((clearColor & 0x001F0000) && ((clearColor & 0x001F0000) >> 16) < 31) << 12);
+           
+               // Clear the scanline buffers with the clear values
+          -    int start = line * 256 * 2, end = start + (256 << resShift);
+          +    int start = line * STRIDE, end = start + 256 * resScale;
+               for (int i = start; i < end; i++) {
+                   framebuffer[0][i] = color;
+                   depthBuffer[0][i] = depth;
+          @@ -254,26 +257,26 @@ void Gpu3DRenderer::drawScanline1(int line) {
+           void Gpu3DRenderer::finishScanline(int line) {
+               // Perform edge marking if enabled
+               if (disp3DCnt & BIT(5)) {
+          -        int offset = line * 256 * 2;
+          -        int w = (256 << resShift) - 1;
+          -        int h = (192 << resShift) - 1;
+          +        int offset = line * STRIDE;
+          +        int w = 256 * resScale - 1;
+          +        int h = 192 * resScale - 1;
+           
+                   for (int i = offset; i <= offset + w; i++) {
+                       if (attribBuffer[0][i] & BIT(14)) { // Edge bit
+                           // Get the polygon IDs of the surrounding pixels
+                           uint32_t id[4] = {
+          -                    (((i & w) > 0) ? attribBuffer[0][i - 1] : (clearColor >> 24)) & 0x3F, // Left
+          -                    (((i & w) < w) ? attribBuffer[0][i + 1] : (clearColor >> 24)) & 0x3F, // Right
+          -                    ((line > 0) ? attribBuffer[0][i - 512] : (clearColor >> 24)) & 0x3F, // Up
+          -                    ((line < h) ? attribBuffer[0][i + 512] : (clearColor >> 24)) & 0x3F // Down
+          +                    (((i - offset) > 0) ? attribBuffer[0][i - 1] : (clearColor >> 24)) & 0x3F, // Left
+          +                    (((i - offset) < w) ? attribBuffer[0][i + 1] : (clearColor >> 24)) & 0x3F, // Right
+          +                    ((line > 0) ? attribBuffer[0][i - STRIDE] : (clearColor >> 24)) & 0x3F, // Up
+          +                    ((line < h) ? attribBuffer[0][i + STRIDE] : (clearColor >> 24)) & 0x3F // Down
+                           };
+           
+                           // Get the depth values of the surrounding pixels
+                           int32_t depth[4] = {
+          -                    (((i & w) > 0) ? depthBuffer[0][i - 1] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))), // Left
+          -                    (((i & w) < w) ? depthBuffer[0][i + 1] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))), // Right
+          -                    ((line > 0) ? depthBuffer[0][i - 512] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))), // Up
+          -                    ((line < h) ? depthBuffer[0][i + 512] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))) // Down
+          +                    (((i - offset) > 0) ? depthBuffer[0][i - 1] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))), // Left
+          +                    (((i - offset) < w) ? depthBuffer[0][i + 1] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))), // Right
+          +                    ((line > 0) ? depthBuffer[0][i - STRIDE] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))), // Up
+          +                    ((line < h) ? depthBuffer[0][i + STRIDE] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))) // Down
+                           };
+           
+                           // Check the surrounding pixels, and mark the edge if at least one has a different ID and greater depth
+          @@ -294,7 +297,7 @@ void Gpu3DRenderer::finishScanline(int line) {
+                   int fogStep = 0x400 >> ((disp3DCnt & 0x0F00) >> 8);
+           
+                   for (int layer = 0; layer < ((disp3DCnt & BIT(4)) ? 2 : 1); layer++) { // Apply to the back layer as well if anti-aliased
+          -            int start = line * 256 * 2, end = start + (256 << resShift);
+          +            int start = line * STRIDE, end = start + 256 * resScale;
+                       for (int i = start; i < end; i++) {
+                           if (attribBuffer[layer][i] & BIT(13)) { // Fog bit
+                               // Determine the fog table index for the current pixel's depth
+          @@ -335,7 +338,7 @@ void Gpu3DRenderer::finishScanline(int line) {
+           
+               // Perform anti-aliasing if enabled
+               if (disp3DCnt & BIT(4)) {
+          -        int start = line * 256 * 2, end = start + (256 << resShift);
+          +        int start = line * STRIDE, end = start + 256 * resScale;
+                   for (int i = start; i < end; i++) {
+                       if (((attribBuffer[0][i] >> 15) & 0x3F) < 0x3F) { // Edge not opaque
+                           // Blend with the lower pixel, or simply set the alpha if the lower pixel has alpha 0
+          @@ -360,15 +363,22 @@ uint8_t *Gpu3DRenderer::getPalette(uint32_t address) {
+               return slot ? &slot[address & 0x3FFF] : nullptr;
+           }
+           
+          +static inline uint32_t mulDiv(uint32_t a, uint32_t b, uint32_t c) {
+          +    // Calculate a * b / c, widening the product to 64 bits only when it would overflow 32 bits
+          +    // This happens with the long spans of high-res rendering; the result is identical otherwise
+          +    uint64_t p = uint64_t(a) * b;
+          +    return (p >> 32) ? uint32_t(p / c) : uint32_t(p) / c;
+          +}
+          +
+           uint32_t Gpu3DRenderer::interpolateLinear(uint32_t v1, uint32_t v2, uint32_t x1, uint32_t x, uint32_t x2) {
+               if (x <= x1) return v1;
+               if (x >= x2) return v2;
+           
+               // Linearly interpolate a new value between the min and max values
+               if (v1 <= v2)
+          -        return v1 + (v2 - v1) * (x - x1) / (x2 - x1);
+          +        return v1 + mulDiv(v2 - v1, x - x1, x2 - x1);
+               else
+          -        return v2 + (v1 - v2) * (x2 - x) / (x2 - x1);
+          +        return v2 + mulDiv(v1 - v2, x2 - x, x2 - x1);
+           }
+           
+           uint32_t Gpu3DRenderer::interpolateLinRev(uint32_t v1, uint32_t v2, uint32_t x1, uint32_t x, uint32_t x2) {
+          @@ -377,9 +387,9 @@ uint32_t Gpu3DRenderer::interpolateLinRev(uint32_t v1, uint32_t v2, uint32_t x1,
+           
+               // Linearly interpolate a new value between the min and max values (reverse formula)
+               if (v1 <= v2)
+          -        return v2 - (v2 - v1) * (x2 - x) / (x2 - x1);
+          +        return v2 - mulDiv(v2 - v1, x2 - x, x2 - x1);
+               else
+          -        return v1 - (v1 - v2) * (x - x1) / (x2 - x1);
+          +        return v1 - mulDiv(v1 - v2, x - x1, x2 - x1);
+           }
+           
+           uint32_t Gpu3DRenderer::interpolateFactor(uint32_t factor, uint32_t shift, uint32_t v1, uint32_t v2) {
+          @@ -898,7 +908,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
+               if (polygon->mode == 3 && polygon->id == 0) { // Shadow mask polygon
+                   // Clear the stencil buffer at the start of a shadow mask polygon group
+                   if (!stencilClear[line]) {
+          -            memset(&stencilBuffer[line * 256 * 2], 0, 256 << resShift);
+          +            memset(&stencilBuffer[line * STRIDE], 0, 256 * resScale);
+                       stencilClear[line] = true;
+                   }
+               }
+          @@ -933,11 +943,11 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
+                       x = x3;
+           
+                   // Invalid viewports can cause out-of-bounds vertices, so only draw within bounds
+          -        if (x >= (256 << resShift))
+          +        if (x >= 256 * resScale)
+                       break;
+           
+                   bool layer = 0;
+          -        int i = line * 256 * 2 + x;
+          +        int i = line * STRIDE + x;
+           
+                   // Calculate the interpolation factor with a precision of 8 bits for polygon fills
+                   uint32_t factor;
+          @@ -947,7 +957,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
+                       factor = 0;
+                   else if (x >= x4) // Clamp max
+                       factor = (1 << 8);
+          -        else if (resShift && ((x - x1) >> 8)) // 64-bit for upscaling
+          +        else if ((x - x1) >> 8) // 64-bit for upscaling
+                       factor = (uint64_t(we[0] * (x - x1)) << 8) / (we[1] * (x4 - x) + we[0] * (x - x1));
+                   else // 32-bit
+                       factor = ((we[0] * (x - x1)) << 8) / (we[1] * (x4 - x) + we[0] * (x - x1));
+          diff --git a/src/gpu_3d_renderer.h b/src/gpu_3d_renderer.h
+          index 9437f46..4e6c24f 100644
+          --- a/src/gpu_3d_renderer.h
+          +++ b/src/gpu_3d_renderer.h
+          @@ -38,8 +38,15 @@ public:
+               void saveState(MemFile &file);
+               void loadState(MemFile &file);
+           
+          +    // High-res 3D renders at an integer scale of the native 256x192 resolution
+          +    // Buffers always use the maximum line stride, so lines stay put at any scale
+          +    static const int MAX_SCALE = 6;
+          +    static const int STRIDE = 256 * MAX_SCALE;
+          +    static const int MAX_LINES = 192 * MAX_SCALE;
+          +
+               void drawScanline(int line);
+               uint32_t *getLine(int line);
+          +    int getScale() { return resScale; }
+           
+               uint16_t readDisp3DCnt() { return disp3DCnt; }
+           
+          @@ -55,19 +62,19 @@ public:
+           private:
+               Core *core;
+           
+          -    bool resShift = false;
+          -    uint32_t framebuffer[2][256 * 192 * 4] = {};
+          -    int32_t depthBuffer[2][256 * 192 * 4] = {};
+          -    uint32_t attribBuffer[2][256 * 192 * 4] = {};
+          -    uint8_t stencilBuffer[256 * 192 * 4] = {};
+          -    bool stencilClear[256 * 2] = {};
+          +    int resScale = 1;
+          +    uint32_t framebuffer[2][STRIDE * MAX_LINES] = {};
+          +    int32_t depthBuffer[2][STRIDE * MAX_LINES] = {};
+          +    uint32_t attribBuffer[2][STRIDE * MAX_LINES] = {};
+          +    uint8_t stencilBuffer[STRIDE * MAX_LINES] = {};
+          +    bool stencilClear[MAX_LINES] = {};
+           
+               int polygonTop[2048] = {};
+               int polygonBot[2048] = {};
+           
+               uint8_t activeThreads = 0;
+               std::vector<std::thread*> threads;
+          -    std::atomic<int> ready[192 * 2];
+          +    std::atomic<int> ready[MAX_LINES];
+           
+               uint16_t disp3DCnt = 0;
+               uint16_t edgeColor[8] = {};
+          diff --git a/src/libretro/libretro.cpp b/src/libretro/libretro.cpp
+          index 68f70b0..1ef2440 100644
+          --- a/src/libretro/libretro.cpp
+          +++ b/src/libretro/libretro.cpp
+          @@ -1,5 +1,6 @@
+           #include <cstdarg>
+           #include <algorithm>
+          +#include <cstdlib>
+           #include <cstring>
+           #include <chrono>
+           #include <sstream>
+          @@ -65,6 +66,10 @@ static bool screenSwapped;
+           static bool swapScreens;
+           static bool screenTouched;
+           
+          +static int ffFrameskipFps = 60; // fast-forward frameskip, 0 = disabled
+          +static bool canDupe = false;
+          +static std::chrono::steady_clock::duration ffDrawCost{}; // average time to run a frame that gets drawn
+          +
+           static auto cursorTimeout = 0;
+           static auto cursorMovedAt = std::chrono::steady_clock::now();
+           static bool cursorVisible = false;
+          @@ -291,7 +296,8 @@ static void initConfig()
+               { "noods_arm7Hle", "ARM7 HLE; disabled|enabled" },
+               { "noods_threaded2D", "Threaded 2D; enabled|disabled" },
+               { "noods_threaded3D", "Threaded 3D; 1 Thread|2 Threads|3 Threads|4 Threads|Disabled" },
+          -    { "noods_highRes3D", "High Resolution 3D; disabled|enabled" },
+          +    { "noods_highRes3D", "High Resolution 3D; disabled|2x|3x|4x|5x|6x" },
+          +    { "noods_ffFrameskip", "Fast-Forward Frameskip; 60 fps|30 fps|20 fps|15 fps|disabled" },
+               { "noods_screenArrangement", "Screen Arrangement; Automatic|Vertical|Horizontal|Single Screen" },
+               { "noods_screenRotation", "Screen Rotation; Normal|Rotated Left|Rotated Right" },
+               { "noods_screenSizing", "Screen Sizing; Even|Enlarge Top|Enlarge Bottom" },
+          @@ -331,7 +337,17 @@ static void updateConfig()
+             Settings::arm7Hle = fetchVariableBool("noods_arm7Hle", false);
+             Settings::threaded2D = fetchVariableBool("noods_threaded2D", true);
+             Settings::threaded3D = fetchVariableEnum("noods_threaded3D", {"Disabled", "1 Thread", "2 Threads", "3 Threads", "4 Threads"}, 1);
+          -  Settings::highRes3D = fetchVariableBool("noods_highRes3D", false);
+          +  {
+          +    // Values are "2x" to "6x"; 2x was called "enabled" when it was the only high-res option
+          +    std::string highRes3D = fetchVariable("noods_highRes3D", "disabled");
+          +    int scale = (highRes3D == "enabled") ? 2 : atoi(highRes3D.c_str());
+          +    Settings::highRes3D = std::min(std::max(scale, 1), (int)Gpu3DRenderer::MAX_SCALE) - 1;
+          +  }
+          +  {
+          +    // Values are "60 fps" etc. or "disabled"
+          +    std::string ffFrameskip = fetchVariable("noods_ffFrameskip", "60 fps");
+          +    ffFrameskipFps = std::max(atoi(ffFrameskip.c_str()), 0);
+          +  }
+             Settings::screenFilter = fetchVariableEnum("noods_screenFilter", {"Nearest", "Upscaled", "Linear"});
+             Settings::screenGhost = fetchVariableBool("noods_screenGhost", false);
+             Settings::emulateAudio = fetchVariableBool("noods_emulateAudio", true);
+          @@ -415,8 +431,8 @@ static void updateScreenLayout()
+               touch.minHeight = touch.winHeight;
+             }
+           
+          -  bool shift = Settings::highRes3D || Settings::screenFilter == 1;
+          -  auto bsize = (layout.minWidth << shift) * (layout.minHeight << shift);
+          +  int scale = Gpu::getOutputScale();
+          +  auto bsize = (layout.minWidth * scale) * (layout.minHeight * scale);
+           
+             if (videoBufferSize != bsize)
+             {
+          @@ -534,22 +550,73 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+             }
+           }
+           
+          -static void renderVideo()
+          +// Fast-forward frameskip: while the frontend fast-forwards, it drops most frames before
+          +// they reach the screen, yet NooDS would still draw every one of them (2D and 3D, at the
+          +// high-res 3D scale). Instead, skip drawing so at most ffFrameskipFps frames get drawn per
+          +// second of real time (never more than the display refresh rate). Emulation still runs
+          +// every frame. Uses RETRO_ENVIRONMENT_GET_FASTFORWARDING (RetroArch 1.9+).
+          +static bool ffShouldSkipNextFrame()
+          +{
+          +  static bool active = false;
+          +  static std::chrono::steady_clock::time_point lastDraw;
+          +  static std::chrono::steady_clock::duration period;
+          +  static int framesSinceDraw = 0;
+          +  bool fastForwarding = false;
+          +
+          +  if (!ffFrameskipFps || !canDupe || !core || core->gbaMode ||
+          +      !envCallback(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &fastForwarding) || !fastForwarding)
+          +  {
+          +    active = false;
+          +    return false;
+          +  }
+          +
+          +  auto now = std::chrono::steady_clock::now();
+          +
+          +  if (!active)
+          +  {
+          +    // Fast-forward just started: draw, and work out the draw period
+          +    float fps = (float)ffFrameskipFps, refresh = 0.0f;
+          +    if (envCallback(RETRO_ENVIRONMENT_GET_TARGET_REFRESH_RATE, &refresh) && refresh >= 1.0f && refresh < fps)
+          +      fps = refresh;
+          +    period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<float>(1.0f / fps));
+          +    lastDraw = now;
+          +    framesSinceDraw = 0;
+          +    active = true;
+          +    return false;
+          +  }
+          +
+          +  // NooDS applies this to the frame after the current one, so wait for a requested frame
+          +  // to come out before requesting the next. Also keep drawing to at most half of the time,
+          +  // so fast-forward stays fast when drawing a frame takes longer than the draw period.
+          +  if (++framesSinceDraw < 2 || now - lastDraw < std::max(period, ffDrawCost * 2))
+          +    return true;
+          +
+          +  lastDraw = now;
+          +  framesSinceDraw = 0;
+          +  return false;
+          +}
+          +
+          +static bool renderVideo()
+           {
+          -  bool shift = Settings::highRes3D || Settings::screenFilter == 1;
+          -  auto width = layout.minWidth << shift;
+          -  auto height = layout.minHeight << shift;
+          +  int scale = Gpu::getOutputScale();
+          +  auto width = layout.minWidth * scale;
+          +  auto height = layout.minHeight * scale;
+           
+          -  static uint32_t buffer[256 * 192 * 8];
+          -  core->gpu.getFrame(buffer, renderGbaScreen);
+          +  static uint32_t buffer[256 * 192 * 2 * Gpu3DRenderer::MAX_SCALE * Gpu3DRenderer::MAX_SCALE];
+          +  if (!core->gpu.getFrame(buffer, renderGbaScreen))
+          +  {
+          +    // No new frame (it was skipped while fast-forwarding), so repeat the last one
+          +    videoCallback(canDupe ? nullptr : videoBuffer.data(), width, height, width * 4);
+          +    return false;
+          +  }
+           
+             if (renderGbaScreen)
+             {
+               copyScreen(
+                 &buffer[0], videoBuffer.data(),
+          -      240 << shift, 160 << shift,
+          -      layout.topX << shift, layout.topY << shift,
+          -      layout.topWidth << shift, layout.topHeight << shift,
+          +      240 * scale, 160 * scale,
+          +      layout.topX * scale, layout.topY * scale,
+          +      layout.topWidth * scale, layout.topHeight * scale,
+                 width
+               );
+             }
+          @@ -558,9 +625,9 @@ static void renderVideo()
+             {
+               copyScreen(
+                 &buffer[0], videoBuffer.data(),
+          -      256 << shift, 192 << shift,
+          -      layout.topX << shift, layout.topY << shift,
+          -      layout.topWidth << shift, layout.topHeight << shift,
+          +      256 * scale, 192 * scale,
+          +      layout.topX * scale, layout.topY * scale,
+          +      layout.topWidth * scale, layout.topHeight * scale,
+                 width
+               );
+             }
+          @@ -568,10 +635,10 @@ static void renderVideo()
+             if (renderBotScreen)
+             {
+               copyScreen(
+          -      &buffer[(256 * 192) << (shift * 2)], videoBuffer.data(),
+          -      256 << shift, 192 << shift,
+          -      layout.botX << shift, layout.botY << shift,
+          -      layout.botWidth << shift, layout.botHeight << shift,
+          +      &buffer[256 * 192 * scale * scale], videoBuffer.data(),
+          +      256 * scale, 192 * scale,
+          +      layout.botX * scale, layout.botY * scale,
+          +      layout.botWidth * scale, layout.botHeight * scale,
+                 width
+               );
+           
+          @@ -579,14 +646,15 @@ static void renderVideo()
+               {
+                 drawCursor(
+                   videoBuffer.data(), touchX, touchY,
+          -        layout.botX << shift, layout.botY << shift,
+          -        layout.botWidth << shift, layout.botHeight << shift,
+          -        layout.minWidth << shift, (layout.botWidth / 256) << shift
+          +        layout.botX * scale, layout.botY * scale,
+          +        layout.botWidth * scale, layout.botHeight * scale,
+          +        layout.minWidth * scale, (layout.botWidth / 256) * scale
+                 );
+               }
+             }
+           
+             videoCallback(videoBuffer.data(), width, height, width * 4);
+          +  return true;
+           }
+           
+           static void renderAudio()
+          @@ -720,8 +788,8 @@ void retro_get_system_av_info(retro_system_av_info* info)
+             info->geometry.base_width = layout.minWidth;
+             info->geometry.base_height = layout.minHeight;
+           
+          -  info->geometry.max_width = info->geometry.base_width;
+          -  info->geometry.max_height = info->geometry.base_height;
+          +  info->geometry.max_width = info->geometry.base_width * Gpu3DRenderer::MAX_SCALE;
+          +  info->geometry.max_height = info->geometry.base_height * Gpu3DRenderer::MAX_SCALE;
+             info->geometry.aspect_ratio = (float)touch.minWidth / (float)touch.minHeight;
+           
+             info->timing.fps = 32.0f * 1024.0f * 1024.0f / 560190.0f;
+          @@ -793,6 +861,9 @@ void retro_init(void)
+             enum retro_pixel_format xrgb888 = RETRO_PIXEL_FORMAT_XRGB8888;
+             envCallback(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &xrgb888);
+           
+          +  if (!envCallback(RETRO_ENVIRONMENT_GET_CAN_DUPE, &canDupe))
+          +    canDupe = false;
+          +
+             micInterface.interface_version = RETRO_MICROPHONE_INTERFACE_VERSION;
+             micAvailable = envCallback(RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE, &micInterface);
+           
+          @@ -1021,9 +1092,13 @@ void retro_run(void)
+               }
+             }
+           
+          +  core->gpu.setSkipNextFrame(ffShouldSkipNextFrame());
+          +  auto runStart = std::chrono::steady_clock::now();
+             core->runCore();
+          +  auto runTime = std::chrono::steady_clock::now() - runStart;
+           
+          -  renderVideo();
+          +  if (renderVideo())
+          +    ffDrawCost = (ffDrawCost * 3 + runTime) / 4;
+             renderAudio();
+           }
+           
+          PATCH
+          git -C noods-src apply --ignore-whitespace --verbose "$PWD/noods.patch"
+          grep -q noods_ffFrameskip noods-src/src/libretro/libretro.cpp
+
+      - name: Build the core for iOS (arm64)
+        shell: bash
+        working-directory: noods-src
+        run: |
+          xcodebuild -version
+          # Upstream targets iOS 8.0; current Xcode wants 12.0+ (RetroArch itself needs 12.0)
+          sed -i '' -E 's/-miphoneos-version-min=[0-9.]+/-miphoneos-version-min=12.0/g' Makefile.libretro
+          make -f Makefile.libretro platform=ios-arm64 -j"$(sysctl -n hw.ncpu)"
+          vtool -show-build noods_libretro_ios.dylib > build-version.txt
+          cat build-version.txt
+          grep -q IOS build-version.txt || { echo "::error::not an iOS binary"; exit 1; }
+          grep -aq noods_ffFrameskip noods_libretro_ios.dylib || { echo "::error::patch missing from binary"; exit 1; }
+
+      - name: Package the core as a RetroArch framework
+        shell: bash
+        run: |
+          FW=noods.libretro.framework
+          mkdir -p "$FW"
+          cp noods-src/noods_libretro_ios.dylib "$FW/noods.libretro"
+          cat > "$FW/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+            <dict>
+              <key>CFBundleExecutable</key>
+              <string>noods.libretro</string>
+              <key>CFBundleName</key>
+              <string>noods.libretro</string>
+              <key>CFBundleIdentifier</key>
+              <string>noods.libretro</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.0.0</string>
+              <key>CFBundleVersion</key>
+              <string>1.0.0</string>
+              <key>MinimumOSVersion</key>
+              <string>12.0</string>
+              <key>CFBundlePackageType</key>
+              <string>FMWK</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+            </dict>
+          </plist>
+          PLIST
+          plutil -lint "$FW/Info.plist"
+          codesign --force --sign - "$FW"
+          ditto -c -k --keepParent "$FW" noods-core-only.zip
+
+      - name: Put the core into the official RetroArch IPA
+        shell: bash
+        run: |
+          case "$CHANNEL" in
+            nightly) URL=https://buildbot.libretro.com/nightly/apple/ios-arm64/RetroArch.ipa ;;
+            *)       URL=https://buildbot.libretro.com/stable/1.22.2/apple/ios-arm64/RetroArch.ipa ;;
+          esac
+          curl -L --fail --retry 3 -o RetroArch.ipa "$URL"
+          rm -rf ipa && mkdir ipa
+          unzip -q RetroArch.ipa -d ipa
+          APPS=(ipa/Payload/*.app)
+          APP="${APPS[0]}"
+          [ -d "$APP" ] || { echo "::error::no app inside this IPA"; exit 1; }
+          CORE="$APP/Frameworks/noods.libretro.framework"
+          [ -f "$CORE/noods.libretro" ] || { echo "::error::no NooDS core in this IPA"; exit 1; }
+          cp noods.libretro.framework/noods.libretro "$CORE/noods.libretro"
+          rm -f "$CORE/noods.libretro.sig"
+          rm -rf "$CORE/_CodeSignature"
+          codesign --force --sign - "$CORE"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
+          OUT="RetroArch-$CHANNEL-noods-highres.ipa"
+          (cd ipa && zip -qry -1 "../$OUT" .)
+          ls -lh "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          {
+            echo "### Done"
+            echo "RetroArch $CHANNEL $VERSION, bundle ID \`$BUNDLE_ID\`"
+            echo
+            echo "1. Download **$OUT** from Artifacts below."
+            echo "2. Back up your saves, then install it the same way as before."
+            echo "3. In NooDS: Quick Menu > Core Options > High Resolution 3D (up to 6x) and Fast-Forward Frameskip."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.OUT }}
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload the core by itself
+        uses: actions/upload-artifact@v7
+        with:
+          path: noods-core-only.zip
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
