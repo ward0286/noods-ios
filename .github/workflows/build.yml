@@ -12,6 +12,12 @@
 #   screens become 16:9, the 3D is stretched to fill them, and the 2D (text
 #   boxes, menus, touch screen) stays its normal shape in the middle. The game
 #   itself is not changed. Off by default; when off, nothing is different.
+# - Cheat fix: RetroArch passes every line of a cheat on one line (joined with
+#   spaces or "+"), and stock NooDS only read the first line, so multi-line
+#   cheats did nothing. Now every line is read, like DeSmuME does.
+# - L3 button flips the 3D resolution between High Resolution 3D and a second
+#   scale ("L3 Toggles 3D Resolution To", 2x by default), with an on-screen
+#   message. It can be remapped in RetroArch's controls ("Toggle 3D resolution").
 # The full patch is in the step below.
 #
 # Runs on every push, or from Actions > this workflow > Run workflow.
@@ -49,7 +55,7 @@ jobs:
           git -C noods-src checkout --quiet "$NOODS_COMMIT"
           git -C noods-src log -1 --format='%H %s'
 
-      - name: Apply the patch (high-res 3D, fast-forward frameskip, widescreen cheat mode)
+      - name: Apply the patch (high-res 3D, FF frameskip, widescreen mode, cheat fix, L3 res toggle)
         shell: bash
         run: |
           cat > noods.patch <<'PATCH'
@@ -766,7 +772,7 @@ jobs:
                void drawObjPixel(int line, int x, uint32_t pixel, int8_t priority);
            
           diff --git a/src/gpu_3d.cpp b/src/gpu_3d.cpp
-          index 4b1a0aa..96d6862 100644
+          index 4b1a0aa..6291eab 100644
           --- a/src/gpu_3d.cpp
           +++ b/src/gpu_3d.cpp
           @@ -17,6 +17,7 @@
@@ -777,7 +783,7 @@ jobs:
            #include <cstring>
            #include "core.h"
            
-          @@ -388,21 +389,24 @@ void Gpu3D::runCommands() {
+          @@ -388,21 +389,27 @@ void Gpu3D::runCommands() {
            
            void Gpu3D::processVertices() {
                // Scale the viewport based on the high-res 3D setting
@@ -788,7 +794,10 @@ jobs:
           -    uint16_t h = viewport[3] << resShift;
           -    uint16_t xMask = (0x200 << resShift) - 1;
           -    uint16_t yMask = (0x100 << resShift) - 1;
-          +    int64_t scale = std::min(std::max(Settings::highRes3D + 1, 1), (int)Gpu3DRenderer::MAX_SCALE);
+          +    // Use the same scale for all of a frame's vertices, even if the setting changes partway through
+          +    if (!scaleIn)
+          +        scaleIn = std::min(std::max(Settings::highRes3D + 1, 1), (int)Gpu3DRenderer::MAX_SCALE);
+          +    int64_t scale = scaleIn;
           +    int64_t x = viewport[0] * scale;
           +    int64_t y = viewport[1] * scale;
           +    int64_t w = viewport[2] * scale;
@@ -811,8 +820,43 @@ jobs:
                        verticesIn[i].z = (((((int64_t)verticesIn[i].z << 14) / verticesIn[i].w) + 0x3FFF) << 9);
                    }
                }
+          @@ -437,6 +444,10 @@ void Gpu3D::swapBuffers() {
+                           p->wShift -= 4;
+               }
+           
+          +    // Pass the vertices' scale along with them, and pick up the current setting for the next frame
+          +    scaleOut = scaleIn;
+          +    scaleIn = 0;
+          +
+               // Swap the vertex buffers
+               SWAP(verticesOut, verticesIn);
+               vertexCountOut = vertexCountIn;
+          diff --git a/src/gpu_3d.h b/src/gpu_3d.h
+          index 3ce700d..a1b6868 100644
+          --- a/src/gpu_3d.h
+          +++ b/src/gpu_3d.h
+          @@ -97,6 +97,10 @@ public:
+               uint16_t polygonCountOut = 0;
+               uint16_t vertexCountOut = 0;
+           
+          +    // High-res 3D scale the out vertices were made for (0 until the first swap)
+          +    // The setting can change between frames, and the renderer has to use the scale the vertices were made for
+          +    int scaleOut = 0;
+          +
+               Gpu3D(Core *core): core(core) {}
+               void saveState(MemFile &file);
+               void loadState(MemFile &file);
+          @@ -153,6 +157,8 @@ public:
+               void writeGxStat(uint32_t mask, uint32_t value);
+           
+           private:
+          +    int scaleIn = 0; // High-res 3D scale the in vertices are being made for (0 until a frame's first vertices)
+          +
+               Core *core;
+           
+               GXState state = GX_IDLE;
           diff --git a/src/gpu_3d_renderer.cpp b/src/gpu_3d_renderer.cpp
-          index 224ce57..f0fa1ef 100644
+          index 224ce57..1ee4fbb 100644
           --- a/src/gpu_3d_renderer.cpp
           +++ b/src/gpu_3d_renderer.cpp
           @@ -17,6 +17,7 @@
@@ -876,18 +920,20 @@ jobs:
            
                        _Polygon *polygon = &core->gpu3D.polygonsOut[i];
                        for (int j = 0; j < polygon->size; j++) {
-          @@ -129,8 +131,8 @@ void Gpu3DRenderer::drawScanline(int line) {
+          @@ -129,8 +131,10 @@ void Gpu3DRenderer::drawScanline(int line) {
                        if (polygonTop[i] == polygonBot[i]) polygonBot[i]++;
                    }
            
           -        // Update the resolution shift for the next frame
           -        resShift = Settings::highRes3D;
-          +        // Update the resolution scale for the next frame
-          +        resScale = std::min(std::max(Settings::highRes3D + 1, 1), (int)MAX_SCALE);
+          +        // Update the resolution scale for the next frame, to the scale its vertices were made for
+          +        // Before any vertices exist, follow the setting
+          +        int scale = core->gpu3D.scaleOut ? core->gpu3D.scaleOut : (Settings::highRes3D + 1);
+          +        resScale = std::min(std::max(scale, 1), (int)MAX_SCALE);
            
                    // Clean up any existing threads
                    for (size_t i = 0; i < threads.size(); i++) {
-          @@ -142,7 +144,7 @@ void Gpu3DRenderer::drawScanline(int line) {
+          @@ -142,7 +146,7 @@ void Gpu3DRenderer::drawScanline(int line) {
                    // Set up threaded 3D rendering if enabled
                    if ((activeThreads = Settings::threaded3D & 0xF)) {
                        // Mark the scanlines as not ready
@@ -896,7 +942,7 @@ jobs:
                            ready[i].store(0);
            
                        // Create threads to draw the scanlines
-          @@ -153,12 +155,13 @@ void Gpu3DRenderer::drawScanline(int line) {
+          @@ -153,12 +157,13 @@ void Gpu3DRenderer::drawScanline(int line) {
            
                // Draw scanlines normally when threading is disabled
                if (activeThreads == 0) {
@@ -914,7 +960,7 @@ jobs:
                        }
                    }
                    else {
-          @@ -174,7 +177,7 @@ void Gpu3DRenderer::drawThreaded(int thread) {
+          @@ -174,7 +179,7 @@ void Gpu3DRenderer::drawThreaded(int thread) {
                // Draw the 3D scanlines in a threaded sequence
                // The amount of scanlines skipped per thread depends on the number of active threads
                // Together, they render the entire 3D image
@@ -923,7 +969,7 @@ jobs:
                for (i = thread; i < end; i += activeThreads) {
                    switch (ready[i].exchange(1)) {
                    case 0:
-          @@ -204,7 +207,7 @@ void Gpu3DRenderer::drawThreaded(int thread) {
+          @@ -204,7 +209,7 @@ void Gpu3DRenderer::drawThreaded(int thread) {
                int prev = i - activeThreads;
            
                // Wait for this thread's final scanline and its surrounding scanlines to be drawn
@@ -932,7 +978,7 @@ jobs:
                    std::this_thread::yield();
            
                // Finish this thread's final scanline
-          @@ -221,7 +224,7 @@ void Gpu3DRenderer::drawScanline1(int line) {
+          @@ -221,7 +226,7 @@ void Gpu3DRenderer::drawScanline1(int line) {
                    (0x3F << 15) | (((clearColor & 0x001F0000) && ((clearColor & 0x001F0000) >> 16) < 31) << 12);
            
                // Clear the scanline buffers with the clear values
@@ -941,7 +987,7 @@ jobs:
                for (int i = start; i < end; i++) {
                    framebuffer[0][i] = color;
                    depthBuffer[0][i] = depth;
-          @@ -254,26 +257,26 @@ void Gpu3DRenderer::drawScanline1(int line) {
+          @@ -254,26 +259,26 @@ void Gpu3DRenderer::drawScanline1(int line) {
            void Gpu3DRenderer::finishScanline(int line) {
                // Perform edge marking if enabled
                if (disp3DCnt & BIT(5)) {
@@ -979,7 +1025,7 @@ jobs:
                            };
            
                            // Check the surrounding pixels, and mark the edge if at least one has a different ID and greater depth
-          @@ -294,7 +297,7 @@ void Gpu3DRenderer::finishScanline(int line) {
+          @@ -294,7 +299,7 @@ void Gpu3DRenderer::finishScanline(int line) {
                    int fogStep = 0x400 >> ((disp3DCnt & 0x0F00) >> 8);
            
                    for (int layer = 0; layer < ((disp3DCnt & BIT(4)) ? 2 : 1); layer++) { // Apply to the back layer as well if anti-aliased
@@ -988,7 +1034,7 @@ jobs:
                        for (int i = start; i < end; i++) {
                            if (attribBuffer[layer][i] & BIT(13)) { // Fog bit
                                // Determine the fog table index for the current pixel's depth
-          @@ -335,7 +338,7 @@ void Gpu3DRenderer::finishScanline(int line) {
+          @@ -335,7 +340,7 @@ void Gpu3DRenderer::finishScanline(int line) {
            
                // Perform anti-aliasing if enabled
                if (disp3DCnt & BIT(4)) {
@@ -997,7 +1043,7 @@ jobs:
                    for (int i = start; i < end; i++) {
                        if (((attribBuffer[0][i] >> 15) & 0x3F) < 0x3F) { // Edge not opaque
                            // Blend with the lower pixel, or simply set the alpha if the lower pixel has alpha 0
-          @@ -360,15 +363,22 @@ uint8_t *Gpu3DRenderer::getPalette(uint32_t address) {
+          @@ -360,15 +365,22 @@ uint8_t *Gpu3DRenderer::getPalette(uint32_t address) {
                return slot ? &slot[address & 0x3FFF] : nullptr;
            }
            
@@ -1022,7 +1068,7 @@ jobs:
            }
            
            uint32_t Gpu3DRenderer::interpolateLinRev(uint32_t v1, uint32_t v2, uint32_t x1, uint32_t x, uint32_t x2) {
-          @@ -377,9 +387,9 @@ uint32_t Gpu3DRenderer::interpolateLinRev(uint32_t v1, uint32_t v2, uint32_t x1,
+          @@ -377,9 +389,9 @@ uint32_t Gpu3DRenderer::interpolateLinRev(uint32_t v1, uint32_t v2, uint32_t x1,
            
                // Linearly interpolate a new value between the min and max values (reverse formula)
                if (v1 <= v2)
@@ -1034,7 +1080,7 @@ jobs:
            }
            
            uint32_t Gpu3DRenderer::interpolateFactor(uint32_t factor, uint32_t shift, uint32_t v1, uint32_t v2) {
-          @@ -898,7 +908,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
+          @@ -898,7 +910,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
                if (polygon->mode == 3 && polygon->id == 0) { // Shadow mask polygon
                    // Clear the stencil buffer at the start of a shadow mask polygon group
                    if (!stencilClear[line]) {
@@ -1043,7 +1089,7 @@ jobs:
                        stencilClear[line] = true;
                    }
                }
-          @@ -933,11 +943,11 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
+          @@ -933,11 +945,11 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
                        x = x3;
            
                    // Invalid viewports can cause out-of-bounds vertices, so only draw within bounds
@@ -1057,7 +1103,7 @@ jobs:
            
                    // Calculate the interpolation factor with a precision of 8 bits for polygon fills
                    uint32_t factor;
-          @@ -947,7 +957,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
+          @@ -947,7 +959,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
                        factor = 0;
                    else if (x >= x4) // Clamp max
                        factor = (1 << 8);
@@ -1114,40 +1160,54 @@ jobs:
                uint16_t disp3DCnt = 0;
                uint16_t edgeColor[8] = {};
           diff --git a/src/libretro/libretro.cpp b/src/libretro/libretro.cpp
-          index 68f70b0..8c6b4d8 100644
+          index 68f70b0..82ce74e 100644
           --- a/src/libretro/libretro.cpp
           +++ b/src/libretro/libretro.cpp
-          @@ -1,5 +1,6 @@
+          @@ -1,5 +1,7 @@
            #include <cstdarg>
+          +#include <cstdio>
            #include <algorithm>
           +#include <cstdlib>
            #include <cstring>
            #include <chrono>
            #include <sstream>
-          @@ -65,6 +66,11 @@ static bool screenSwapped;
+          @@ -65,6 +67,15 @@ static bool screenSwapped;
            static bool swapScreens;
            static bool screenTouched;
            
           +static int ffFrameskipFps = 60; // fast-forward frameskip, 0 = disabled
           +static bool widescreenOption = false; // widescreen cheat mode, applied in updateScreenLayout
+          +static int mainScale3D = 1; // High Resolution 3D option
+          +static int toggleScale3D = 0; // scale the L3 button switches to, 0 = disabled
+          +static bool toggleActive = false; // whether the L3 button has switched to toggleScale3D
+          +static bool togglePressed = false;
           +static bool canDupe = false;
           +static std::chrono::steady_clock::duration ffDrawCost{}; // average time to run a frame that gets drawn
           +
            static auto cursorTimeout = 0;
            static auto cursorMovedAt = std::chrono::steady_clock::now();
            static bool cursorVisible = false;
-          @@ -291,7 +297,9 @@ static void initConfig()
+          @@ -272,6 +283,7 @@ static void initInput(void)
+               { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2, "Microphone" },
+               { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2, "Swap screens" },
+               { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3, "Touch joystick" },
+          +    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3, "Toggle 3D resolution" },
+               { 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Touch joystick X" },
+               { 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Touch joystick Y" },
+               { 0 },
+          @@ -291,7 +303,10 @@ static void initConfig()
                { "noods_arm7Hle", "ARM7 HLE; disabled|enabled" },
                { "noods_threaded2D", "Threaded 2D; enabled|disabled" },
                { "noods_threaded3D", "Threaded 3D; 1 Thread|2 Threads|3 Threads|4 Threads|Disabled" },
           -    { "noods_highRes3D", "High Resolution 3D; disabled|enabled" },
           +    { "noods_highRes3D", "High Resolution 3D; disabled|2x|3x|4x|5x|6x" },
+          +    { "noods_resToggle", "L3 Toggles 3D Resolution To; 2x|3x|4x|5x|6x|1x|disabled" },
           +    { "noods_ffFrameskip", "Fast-Forward Frameskip; 60 fps|30 fps|20 fps|15 fps|disabled" },
           +    { "noods_widescreen", "Widescreen Cheat Mode; disabled|enabled" },
                { "noods_screenArrangement", "Screen Arrangement; Automatic|Vertical|Horizontal|Single Screen" },
                { "noods_screenRotation", "Screen Rotation; Normal|Rotated Left|Rotated Right" },
                { "noods_screenSizing", "Screen Sizing; Even|Enlarge Top|Enlarge Bottom" },
-          @@ -331,7 +339,18 @@ static void updateConfig()
+          @@ -331,7 +346,24 @@ static void updateConfig()
              Settings::arm7Hle = fetchVariableBool("noods_arm7Hle", false);
              Settings::threaded2D = fetchVariableBool("noods_threaded2D", true);
              Settings::threaded3D = fetchVariableEnum("noods_threaded3D", {"Disabled", "1 Thread", "2 Threads", "3 Threads", "4 Threads"}, 1);
@@ -1156,7 +1216,13 @@ jobs:
           +    // Values are "2x" to "6x"; 2x was called "enabled" when it was the only high-res option
           +    std::string highRes3D = fetchVariable("noods_highRes3D", "disabled");
           +    int scale = (highRes3D == "enabled") ? 2 : atoi(highRes3D.c_str());
-          +    Settings::highRes3D = std::min(std::max(scale, 1), (int)Gpu3DRenderer::MAX_SCALE) - 1;
+          +    mainScale3D = std::min(std::max(scale, 1), (int)Gpu3DRenderer::MAX_SCALE);
+          +
+          +    // L3 flips between that scale and this one; "disabled" turns the button off
+          +    std::string resToggle = fetchVariable("noods_resToggle", "2x");
+          +    toggleScale3D = std::min(std::max(atoi(resToggle.c_str()), 0), (int)Gpu3DRenderer::MAX_SCALE);
+          +    if (!toggleScale3D) toggleActive = false;
+          +    Settings::highRes3D = (toggleActive ? toggleScale3D : mainScale3D) - 1;
           +  }
           +  {
           +    // Values are "60 fps" etc. or "disabled"
@@ -1167,7 +1233,49 @@ jobs:
              Settings::screenFilter = fetchVariableEnum("noods_screenFilter", {"Nearest", "Upscaled", "Linear"});
              Settings::screenGhost = fetchVariableBool("noods_screenGhost", false);
              Settings::emulateAudio = fetchVariableBool("noods_emulateAudio", true);
-          @@ -360,6 +379,11 @@ static void updateScreenLayout()
+          @@ -356,10 +388,53 @@ static void updateConfig()
+             envCallback(RETRO_ENVIRONMENT_SET_ROTATION, &screenRotation);
+           }
+           
+          +static void updateVideoBuffer()
+          +{
+          +  // Size the video buffer for the layout at the current output scale, and clear it
+          +  int scale = Gpu::getOutputScale();
+          +  auto bsize = (layout.minWidth * scale) * (layout.minHeight * scale);
+          +
+          +  if (videoBufferSize != bsize)
+          +  {
+          +    videoBuffer.resize(bsize);
+          +    videoBufferSize = bsize;
+          +  }
+          +
+          +  memset(videoBuffer.data(), 0, videoBuffer.size() * sizeof(videoBuffer[0]));
+          +}
+          +
+          +static void showMessage(const char *text)
+          +{
+          +  // Show a short notification, with the older interface as a fallback
+          +  static char buffer[64];
+          +  strncpy(buffer, text, sizeof(buffer) - 1);
+          +  buffer[sizeof(buffer) - 1] = 0;
+          +
+          +  retro_message_ext message = {};
+          +  message.msg = buffer;
+          +  message.duration = 2000;
+          +  message.priority = 1;
+          +  message.level = RETRO_LOG_INFO;
+          +  message.target = RETRO_MESSAGE_TARGET_OSD;
+          +  message.type = RETRO_MESSAGE_TYPE_NOTIFICATION;
+          +  message.progress = -1;
+          +
+          +  if (!envCallback(RETRO_ENVIRONMENT_SET_MESSAGE_EXT, &message))
+          +  {
+          +    retro_message legacy = { buffer, 120 };
+          +    envCallback(RETRO_ENVIRONMENT_SET_MESSAGE, &legacy);
+          +  }
+          +}
+          +
+           static void updateScreenLayout()
            {
              int screenSizing = 0; int screenWidth = 0; int screenHeight = 0;
            
@@ -1179,18 +1287,25 @@ jobs:
              if (screenArrangement == 1 && screenRotation && ScreenLayout::screenSizing)
              {
                screenSizing = ScreenLayout::screenSizing;
-          @@ -415,8 +439,8 @@ static void updateScreenLayout()
+          @@ -415,16 +490,7 @@ static void updateScreenLayout()
                touch.minHeight = touch.winHeight;
              }
            
           -  bool shift = Settings::highRes3D || Settings::screenFilter == 1;
           -  auto bsize = (layout.minWidth << shift) * (layout.minHeight << shift);
-          +  int scale = Gpu::getOutputScale();
-          +  auto bsize = (layout.minWidth * scale) * (layout.minHeight * scale);
+          -
+          -  if (videoBufferSize != bsize)
+          -  {
+          -    videoBuffer.resize(bsize);
+          -    videoBufferSize = bsize;
+          -  }
+          -
+          -  memset(videoBuffer.data(), 0, videoBuffer.size() * sizeof(videoBuffer[0]));
+          +  updateVideoBuffer();
+           }
            
-             if (videoBufferSize != bsize)
-             {
-          @@ -534,22 +558,77 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+           static void checkConfigVariables()
+          @@ -534,22 +600,77 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
              }
            }
            
@@ -1217,9 +1332,7 @@ jobs:
           +    active = false;
           +    return false;
           +  }
-           
-          -  static uint32_t buffer[256 * 192 * 8];
-          -  core->gpu.getFrame(buffer, renderGbaScreen);
+          +
           +  auto now = std::chrono::steady_clock::now();
           +
           +  if (!active)
@@ -1240,7 +1353,9 @@ jobs:
           +  // so fast-forward stays fast when drawing a frame takes longer than the draw period.
           +  if (++framesSinceDraw < 2 || now - lastDraw < std::max(period, ffDrawCost * 2))
           +    return true;
-          +
+           
+          -  static uint32_t buffer[256 * 192 * 8];
+          -  core->gpu.getFrame(buffer, renderGbaScreen);
           +  lastDraw = now;
           +  framesSinceDraw = 0;
           +  return false;
@@ -1277,7 +1392,7 @@ jobs:
                  width
                );
              }
-          @@ -558,9 +637,9 @@ static void renderVideo()
+          @@ -558,9 +679,9 @@ static void renderVideo()
              {
                copyScreen(
                  &buffer[0], videoBuffer.data(),
@@ -1290,7 +1405,7 @@ jobs:
                  width
                );
              }
-          @@ -568,25 +647,40 @@ static void renderVideo()
+          @@ -568,25 +689,40 @@ static void renderVideo()
              if (renderBotScreen)
              {
                copyScreen(
@@ -1341,7 +1456,7 @@ jobs:
            }
            
            static void renderAudio()
-          @@ -720,8 +814,8 @@ void retro_get_system_av_info(retro_system_av_info* info)
+          @@ -720,8 +856,8 @@ void retro_get_system_av_info(retro_system_av_info* info)
              info->geometry.base_width = layout.minWidth;
              info->geometry.base_height = layout.minHeight;
            
@@ -1352,7 +1467,7 @@ jobs:
              info->geometry.aspect_ratio = (float)touch.minWidth / (float)touch.minHeight;
            
              info->timing.fps = 32.0f * 1024.0f * 1024.0f / 560190.0f;
-          @@ -793,6 +887,9 @@ void retro_init(void)
+          @@ -793,6 +929,9 @@ void retro_init(void)
              enum retro_pixel_format xrgb888 = RETRO_PIXEL_FORMAT_XRGB8888;
              envCallback(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &xrgb888);
            
@@ -1362,7 +1477,30 @@ jobs:
              micInterface.interface_version = RETRO_MICROPHONE_INTERFACE_VERSION;
              micAvailable = envCallback(RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE, &micInterface);
            
-          @@ -958,6 +1055,14 @@ void retro_run(void)
+          @@ -892,6 +1031,22 @@ void retro_run(void)
+                 core->input.releaseKey(i);
+             }
+           
+          +  // L3 flips the 3D resolution between the High Resolution 3D option and the toggle scale
+          +  // The frame being drawn finishes at its old scale, and the next one uses the new scale
+          +  bool resPressed = toggleScale3D && !core->gbaMode && getButtonState(RETRO_DEVICE_ID_JOYPAD_L3);
+          +  if (resPressed && !togglePressed)
+          +  {
+          +    toggleActive = !toggleActive;
+          +    int scale = toggleActive ? toggleScale3D : mainScale3D;
+          +    Settings::highRes3D = scale - 1;
+          +    updateVideoBuffer();
+          +
+          +    char text[64];
+          +    snprintf(text, sizeof(text), "3D resolution: %dx", scale);
+          +    showMessage(text);
+          +  }
+          +  togglePressed = resPressed;
+          +
+             if (micInputMode != "Silence")
+             {
+               bool micPressed = getButtonState(RETRO_DEVICE_ID_JOYPAD_L2);
+          @@ -958,6 +1113,14 @@ void retro_run(void)
                  bool inScreenX = newX >= touch.botX && newX <= touch.botX + touch.botWidth;
                  bool inScreenY = newY >= touch.botY && newY <= touch.botY + touch.botHeight;
            
@@ -1377,7 +1515,7 @@ jobs:
                  if (inScreenX && inScreenY)
                  {
                    touchScreen |= inputStateCallback(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT);
-          @@ -969,14 +1074,14 @@ void retro_run(void)
+          @@ -969,14 +1132,14 @@ void retro_run(void)
                    lastMouseX = newX;
                    lastMouseY = newY;
            
@@ -1394,7 +1532,7 @@ jobs:
                  auto speedY = (touch.botHeight / 40.0);
            
                  float moveX = getAxisState(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
-          @@ -1004,7 +1109,7 @@ void retro_run(void)
+          @@ -1004,7 +1167,7 @@ void retro_run(void)
                  cursorMovedAt = std::chrono::steady_clock::now();
                }
            
@@ -1403,7 +1541,7 @@ jobs:
                touchY = clampValue(pointerY, 0, layout.botHeight);
            
                if (touchScreen)
-          @@ -1021,9 +1126,13 @@ void retro_run(void)
+          @@ -1021,9 +1184,13 @@ void retro_run(void)
                }
              }
            
@@ -1416,6 +1554,43 @@ jobs:
           +  if (renderVideo())
           +    ffDrawCost = (ffDrawCost * 3 + runTime) / 4;
              renderAudio();
+           }
+           
+          @@ -1095,18 +1262,29 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code)
+           {
+             ARCheat cheat;
+           
+          -  cheat.name = index;
+          +  cheat.name = std::to_string(index);
+             cheat.enabled = enabled;
+           
+          -  std::istringstream stream(code);
+          -  std::string line;
+          -
+          -  while (getline(stream, line) && !line.empty())
+          +  // RetroArch passes all of a cheat's lines as one line, joined with spaces or '+' (cheat files
+          +  // and the on-screen keyboard can't hold new lines), so read the code as a stream of 8-digit hex
+          +  // words and ignore everything else, like other DS cores do. Codes are often typed with the
+          +  // letter O in place of zero, so treat it as zero.
+          +  std::string digits;
+          +  for (const char *c = code; c && *c; c++)
+             {
+          -    cheat.code.push_back(strtoll(&line[0], nullptr, 16));
+          -    cheat.code.push_back(strtoll(&line[8], nullptr, 16));
+          +    if ((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f') || (*c >= 'A' && *c <= 'F'))
+          +      digits += *c;
+          +    else if (*c == 'O' || *c == 'o')
+          +      digits += '0';
+             }
+           
+          +  // Each line of a code is 2 words; leave out codes that don't add up to whole lines
+          +  if (digits.empty() || digits.size() % 16 != 0)
+          +    return;
+          +
+          +  for (size_t i = 0; i < digits.size(); i += 8)
+          +    cheat.code.push_back((uint32_t)strtoul(digits.substr(i, 8).c_str(), nullptr, 16));
+          +
+             core->actionReplay.cheats.push_back(cheat);
            }
            
           diff --git a/src/settings.cpp b/src/settings.cpp
@@ -1446,6 +1621,7 @@ jobs:
           git -C noods-src apply --ignore-whitespace --verbose "$PWD/noods.patch"
           grep -q noods_ffFrameskip noods-src/src/libretro/libretro.cpp
           grep -q noods_widescreen noods-src/src/libretro/libretro.cpp
+          grep -q noods_resToggle noods-src/src/libretro/libretro.cpp
 
       - name: Build the core for iOS (arm64)
         shell: bash
@@ -1460,6 +1636,7 @@ jobs:
           grep -q IOS build-version.txt || { echo "::error::not an iOS binary"; exit 1; }
           grep -aq noods_ffFrameskip noods_libretro_ios.dylib || { echo "::error::patch missing from binary"; exit 1; }
           grep -aq noods_widescreen noods_libretro_ios.dylib || { echo "::error::widescreen option missing from binary"; exit 1; }
+          grep -aq noods_resToggle noods_libretro_ios.dylib || { echo "::error::resolution toggle missing from binary"; exit 1; }
 
       - name: Package the core as a RetroArch framework
         shell: bash
@@ -1526,7 +1703,7 @@ jobs:
             echo
             echo "1. Download **$OUT** from Artifacts below."
             echo "2. Back up your saves, then install it the same way as before."
-            echo "3. In NooDS: Quick Menu > Core Options > High Resolution 3D (up to 6x), Fast-Forward Frameskip, and Widescreen Cheat Mode (use it with a widescreen cheat)."
+            echo "3. In NooDS: Quick Menu > Core Options > High Resolution 3D (up to 6x), Fast-Forward Frameskip, Widescreen Cheat Mode (use it with a widescreen cheat), and L3 Toggles 3D Resolution To."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the IPA
