@@ -1,6 +1,7 @@
 # Builds the NooDS core for iOS with a patch and puts it into the official
-# RetroArch 1.22.2 IPA, ready to install. No Mac needed: this runs on GitHub's
-# free Mac machines (free on public repos).
+# RetroArch nightly IPA (or the 1.22.2 stable IPA if you pick it), ready to
+# install. No Mac needed: this runs on GitHub's free Mac machines (free on
+# public repos).
 #
 # What the patch does:
 # - High Resolution 3D goes up to 6x (stock NooDS stops at 2x). 1x and 2x
@@ -15,9 +16,31 @@
 # - Cheat fix: RetroArch passes every line of a cheat on one line (joined with
 #   spaces or "+"), and stock NooDS only read the first line, so multi-line
 #   cheats did nothing. Now every line is read, like DeSmuME does.
-# - L3 button flips the 3D resolution between High Resolution 3D and a second
-#   scale ("L3 Toggles 3D Resolution To", 2x by default), with an on-screen
-#   message. It can be remapped in RetroArch's controls ("Toggle 3D resolution").
+# - New "Dynamic 3D Resolution" option: times every frame and steps the 3D
+#   scale down when the game can't keep up, and back up when there's room,
+#   between High Resolution 3D and the lowest scale you pick (down to 2x, 3x
+#   or 1x), with an on-screen message. Off by default.
+# - New "Audio Smoothing" option (cubic or linear): smooths the game's sound
+#   samples, which the DS plays as they are, so music sounds less gritty. Beep
+#   and noise channels are left alone. Off by default; when off, the sound is
+#   exactly the same as before.
+# - Threaded 3D: the threads now take the next line that nobody has started
+#   instead of a fixed share, so a thread on a slower core can't hold up the
+#   rest, and they (and the 2D thread) run at the same priority as the game,
+#   which on iPhone keeps them off the slow cores more. The picture is exactly
+#   the same as before.
+# - Widescreen Cheat Mode: screens with no 3D get black sides, and in single
+#   screen layouts the hidden screen isn't drawn for output.
+# - Save protection: the game's save file is written 2 seconds after the game
+#   stops writing its save, not only when content closes, so iOS closing
+#   RetroArch without warning can't lose in-game saves.
+# - Experimental "TV Shows Top Screen" option (off by default): with the phone
+#   connected to a TV, NooDS draws the top screen on the TV itself and
+#   RetroArch shows only the bottom screen on the phone. iOS normally mirrors
+#   the phone, so the TV may need to be unplugged and plugged back in after
+#   the game starts. The TV picture skips RetroArch's HDR and shaders; turn
+#   the option off to go back to the normal mirrored picture. If this part
+#   fails to build, the core is built without it and the run shows a warning.
 # The full patch is in the step below.
 #
 # Runs on every push, or from Actions > this workflow > Run workflow.
@@ -28,12 +51,12 @@ on:
   workflow_dispatch:
     inputs:
       retroarch:
-        description: "RetroArch IPA to put the core in (pick the one you have installed)"
+        description: "RetroArch IPA to put the core in"
         type: choice
         options:
-          - stable
           - nightly
-        default: stable
+          - stable
+        default: nightly
 
 permissions:
   contents: read
@@ -41,7 +64,7 @@ permissions:
 env:
   # jonian/libretro-noods commit the patch was made and tested against
   NOODS_COMMIT: 9a2665306927ede64f4b5c109df79f4015607dbc
-  CHANNEL: ${{ inputs.retroarch || 'stable' }}
+  CHANNEL: ${{ inputs.retroarch || 'nightly' }}
 
 jobs:
   build:
@@ -55,15 +78,95 @@ jobs:
           git -C noods-src checkout --quiet "$NOODS_COMMIT"
           git -C noods-src log -1 --format='%H %s'
 
-      - name: Apply the patch (high-res 3D, FF frameskip, widescreen mode, cheat fix, L3 res toggle)
+      - name: Apply the patch (high-res 3D, FF frameskip, widescreen, cheat fix, dynamic res, audio, threading, saves, TV mode)
         shell: bash
         run: |
           cat > noods.patch <<'PATCH'
+          diff --git a/Makefile.libretro b/Makefile.libretro
+          index 6f1f732..e5a26b0 100644
+          --- a/Makefile.libretro
+          +++ b/Makefile.libretro
+          @@ -61,6 +61,13 @@ else ifneq (,$(findstring ios,$(platform)))
+           	CC += $(IPHONEMINVER)
+           	CXX += $(IPHONEMINVER)
+           
+          +	# Experimental option to show the top screen on a connected TV (build with NOODS_NO_TV=1 to leave it out)
+          +	ifneq ($(NOODS_NO_TV),1)
+          +		ARGS += -DNOODS_TV_SCREEN
+          +		OFILES += $(BUILD)/src/libretro/tv_screen_ios.o
+          +		LIBS += -framework UIKit -framework QuartzCore -framework CoreGraphics -framework Foundation
+          +	endif
+          +
+           # tvOS
+           else ifeq ($(platform), tvos-arm64)
+           	TARGET := $(NAME)_tvos.dylib
+          @@ -140,6 +147,9 @@ endif
+           $(BUILD)/%.o: %.cpp $(HFILES) $(BUILD)
+           	$(CXX) -c -o $@ $(CFLAGS) $(INCS) $<
+           
+          +$(BUILD)/%.o: %.mm $(HFILES) $(BUILD)
+          +	$(CXX) -x objective-c++ -fobjc-arc -c -o $@ $(CFLAGS) $(INCS) $<
+          +
+           $(BUILD):
+           	for dir in $(SRCS); do mkdir -p $(BUILD)/$$dir; done
+           
+          diff --git a/src/cartridge.h b/src/cartridge.h
+          index 50af399..2bf72f0 100644
+          --- a/src/cartridge.h
+          +++ b/src/cartridge.h
+          @@ -37,6 +37,21 @@ enum NdsCmdMode {
+               CMD_DATA
+           };
+           
+          +// A save-changed flag that also counts how many times the save was changed, so the frontend can tell when
+          +// the game has finished writing it
+          +struct SaveDirtyFlag {
+          +    bool value = false;
+          +    uint32_t changes = 0;
+          +
+          +    SaveDirtyFlag &operator=(bool dirty) {
+          +        if (dirty) changes++;
+          +        value = dirty;
+          +        return *this;
+          +    }
+          +
+          +    operator bool() const { return value; }
+          +};
+          +
+           class Cartridge {
+           public:
+               Cartridge(Core *core): core(core) {}
+          @@ -50,6 +65,8 @@ public:
+           
+               int getRomSize() { return romSize; }
+               int getSaveSize() { return saveSize; }
+          +    uint32_t getSaveChanges() { return saveDirty.changes; }
+          +    bool isSaveDirty() { return saveDirty; }
+           
+           protected:
+               Core *core;
+          @@ -57,7 +74,7 @@ protected:
+               FILE *romFile = nullptr;
+               uint8_t *rom = nullptr, *save = nullptr;
+               int romSize = 0, saveSize = -1;
+          -    bool saveDirty = false;
+          +    SaveDirtyFlag saveDirty;
+               std::mutex mutex;
+           
+               std::vector<uint32_t> saveSizes;
           diff --git a/src/gpu.cpp b/src/gpu.cpp
-          index f025844..b1921a4 100644
+          index f025844..d41c265 100644
           --- a/src/gpu.cpp
           +++ b/src/gpu.cpp
-          @@ -40,6 +40,7 @@ Gpu::~Gpu() {
+          @@ -19,6 +19,7 @@
+           
+           #include <cstring>
+           #include "core.h"
+          +#include "thread_qos.h"
+           
+           Gpu::Gpu(Core *core): core(core) {
+               // Mark the thread as not drawing to start
+          @@ -40,6 +41,7 @@ Gpu::~Gpu() {
                    Buffers &buffers = framebuffers.front();
                    delete[] buffers.framebuffer;
                    delete[] buffers.hiRes3D;
@@ -71,10 +174,11 @@ jobs:
                    framebuffers.pop();
                }
            }
-          @@ -92,6 +93,19 @@ uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
+          @@ -92,31 +94,37 @@ uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
                return BIT(15) | (b << 10) | (g << 5) | r;
            }
            
+          -bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
           +int Gpu::getOutputScale() {
           +    // Get the scale of output frames: the high-res 3D scale, or 2x for the upscaled screen filter
           +    int scale = std::min(std::max(Settings::highRes3D + 1, 1), (int)Gpu3DRenderer::MAX_SCALE);
@@ -88,10 +192,12 @@ jobs:
           +            out[y * stride + x] = color;
           +}
           +
-           bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+          +bool Gpu::getFrame(uint32_t *out, bool gbaCrop, int screens) {
+          +    // Output a frame, skipping the work for any screens not in the mask (bit 0 for the top, bit 1 for the bottom)
+          +    // The skipped parts of the output are left as they were
                // Check if a new frame is ready
                if (!ready.load())
-          @@ -99,24 +113,15 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+                   return false;
            
                // Get the next queued buffers
                Buffers &buffers = framebuffers.front();
@@ -122,7 +228,7 @@ jobs:
                }
                else if (core->gbaMode) {
                    int offset = (powCnt1 & BIT(15)) ? 0 : (256 * 192); // Display swap
-          @@ -126,83 +131,134 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+          @@ -126,87 +134,144 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
                    // The DS draws the GBA screen by capturing it to alternating VRAM blocks and then displaying that
                    // While not used officially, it's possible to copy images into VRAM before entering GBA mode to use as a border
                    // Output the GBA frame, centered, with the current VRAM border around it
@@ -134,21 +240,6 @@ jobs:
           -                    line[x * 2] = line[x * 2 + 1] = rgb5ToRgb8((x >= 8 && x < 248 && y >= 16 && y < 176) ? buffers.
           -                        framebuffer[(y - 16) * 256 + x - 8] : core->memory.read<uint16_t>(0, base + (y * 256 + x) * 2));
           -                memcpy(&line[256 * 2], line, 256 * 8);
-          -            }
-          -
-          -            // Clear the secondary display
-          -            memset(&out[(256 * 192 - offset) * 4], 0, 256 * 192 * 4 * sizeof(uint32_t));
-          -        }
-          -        else {
-          -            // Draw to a native resolution buffer
-          -            for (int y = 0; y < 192; y++)
-          -                for (int x = 0; x < 256; x++)
-          -                    out[offset + y * 256 + x] = rgb5ToRgb8((x >= 8 && x < 248 && y >= 16 && y < 176) ? buffers.
-          -                        framebuffer[(y - 16) * 256 + x - 8] : core->memory.read<uint16_t>(0, base + (y * 256 + x) * 2));
-          -
-          -            // Clear the secondary display
-          -            memset(&out[256 * 192 - offset], 0, 256 * 192 * sizeof(uint32_t));
-          -        }
           +        // GBA doesn't have 3D, but draw the screen upscaled for consistency
           +        int stride = 256 * scale;
           +        uint32_t *screen = &out[offset * scale * scale];
@@ -159,25 +250,7 @@ jobs:
           +
           +        // Clear the secondary display
           +        memset(&out[(256 * 192 - offset) * scale * scale], 0, 256 * 192 * scale * scale * sizeof(uint32_t));
-               }
-          -    else {
-          -        // Output the full frame in RGB8 format
-          -        if (Settings::highRes3D || Settings::screenFilter == 1) {
-          -            if (buffers.hiRes3D) {
-          -                // Draw the screens upscaled, replacing any 3D pixels with high-res output
-          -                for (int y = 0; y < 192 * 2; y++) {
-          -                    for (int x = 0; x < 256; x++) {
-          -                        uint32_t value = buffers.framebuffer[y * 256 + x];
-          -                        int i = (y * 2) * (256 * 2) + (x * 2);
-          -                        if (value & BIT(26)) { // 3D
-          -                            uint32_t value2 = buffers.hiRes3D[(i + 0) % (256 * 192 * 4)];
-          -                            out[i + 0] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
-          -                            value2 = buffers.hiRes3D[(i + 1) % (256 * 192 * 4)];
-          -                            out[i + 1] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
-          -                            value2 = buffers.hiRes3D[(i + 512) % (256 * 192 * 4)];
-          -                            out[i + 512] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
-          -                            value2 = buffers.hiRes3D[(i + 513) % (256 * 192 * 4)];
-          -                            out[i + 513] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+          +    }
           +    else if (Settings::widescreen2D) {
           +        // Output the full frame in RGB8 format, with widescreen (342-pixel-wide) screens
           +        // Engine A's screen uses its widescreen image, with any high-res 3D stretched across it the same way
@@ -196,6 +269,7 @@ jobs:
           +        }
           +
           +        for (int screen = 0; screen < 2; screen++) {
+          +            if (!(screens & BIT(screen))) continue;
           +            uint32_t *base = &out[screen * width * 192 * scale * scale];
           +
           +            if (buffers.wsFramebuffer && screen == buffers.wsScreen) {
@@ -213,32 +287,54 @@ jobs:
           +                                    block[sy * stride + sx] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
           +                                }
           +                            }
-                                   }
-                                   else {
-          -                            uint32_t color = rgb6ToRgb8(value);
-          -                            out[i + 0] = out[i + 1] = color;
-          -                            out[i + 512] = out[i + 513] = color;
+          +                        }
+          +                        else {
           +                            fillBlock(block, stride, scale, rgb6ToRgb8(value));
-                                   }
-                               }
-                           }
+          +                        }
+          +                    }
+          +                }
                        }
-                       else {
-          -                // Even when 3D isn't enabled, draw the screens upscaled for consistency
-          -                for (int y = 0; y < 192 * 2; y++) {
-          -                    uint32_t *line = &out[y * 256 * 4];
-          -                    for (int x = 0; x < 256; x++)
-          -                        line[x * 2] = line[x * 2 + 1] = rgb6ToRgb8(buffers.framebuffer[y * 256 + x]);
-          -                    memcpy(&line[256 * 2], line, 256 * 8);
+          +            else {
           +                for (int y = 0; y < 192 * scale; y++) {
           +                    for (int x = 0; x < margin * scale; x++) {
           +                        base[y * stride + x] = black;
           +                        base[y * stride + (width - margin) * scale + x] = black;
           +                    }
           +                }
-          +
+           
+          -            // Clear the secondary display
+          -            memset(&out[(256 * 192 - offset) * 4], 0, 256 * 192 * 4 * sizeof(uint32_t));
+          -        }
+          -        else {
+          -            // Draw to a native resolution buffer
+          -            for (int y = 0; y < 192; y++)
+          -                for (int x = 0; x < 256; x++)
+          -                    out[offset + y * 256 + x] = rgb5ToRgb8((x >= 8 && x < 248 && y >= 16 && y < 176) ? buffers.
+          -                        framebuffer[(y - 16) * 256 + x - 8] : core->memory.read<uint16_t>(0, base + (y * 256 + x) * 2));
+          -
+          -            // Clear the secondary display
+          -            memset(&out[256 * 192 - offset], 0, 256 * 192 * sizeof(uint32_t));
+          -        }
+          -    }
+          -    else {
+          -        // Output the full frame in RGB8 format
+          -        if (Settings::highRes3D || Settings::screenFilter == 1) {
+          -            if (buffers.hiRes3D) {
+          -                // Draw the screens upscaled, replacing any 3D pixels with high-res output
+          -                for (int y = 0; y < 192 * 2; y++) {
           +                for (int y = 0; y < 192; y++) {
-          +                    for (int x = 0; x < 256; x++) {
+                               for (int x = 0; x < 256; x++) {
+          -                        uint32_t value = buffers.framebuffer[y * 256 + x];
+          -                        int i = (y * 2) * (256 * 2) + (x * 2);
+          -                        if (value & BIT(26)) { // 3D
+          -                            uint32_t value2 = buffers.hiRes3D[(i + 0) % (256 * 192 * 4)];
+          -                            out[i + 0] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+          -                            value2 = buffers.hiRes3D[(i + 1) % (256 * 192 * 4)];
+          -                            out[i + 1] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+          -                            value2 = buffers.hiRes3D[(i + 512) % (256 * 192 * 4)];
+          -                            out[i + 512] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
+          -                            value2 = buffers.hiRes3D[(i + 513) % (256 * 192 * 4)];
+          -                            out[i + 513] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
           +                        uint32_t value = buffers.framebuffer[screen * 256 * 192 + y * 256 + x];
           +                        uint32_t *block = &base[(y * scale) * stride + (margin + x) * scale];
           +
@@ -250,18 +346,24 @@ jobs:
           +                                    block[sy * stride + sx] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
           +                                }
           +                            }
-          +                        }
-          +                        else {
+                                   }
+                                   else {
+          -                            uint32_t color = rgb6ToRgb8(value);
+          -                            out[i + 0] = out[i + 1] = color;
+          -                            out[i + 512] = out[i + 513] = color;
           +                            fillBlock(block, stride, scale, rgb6ToRgb8(value));
-          +                        }
-          +                    }
+                                   }
+                               }
                            }
                        }
-                   }
-          -        else {
-          -            // Draw to a native resolution buffer
-          -            for (int i = 0; i < 256 * 192 * 2; i++)
-          -                out[i] = rgb6ToRgb8(buffers.framebuffer[i]);
+          -            else {
+          -                // Even when 3D isn't enabled, draw the screens upscaled for consistency
+          -                for (int y = 0; y < 192 * 2; y++) {
+          -                    uint32_t *line = &out[y * 256 * 4];
+          -                    for (int x = 0; x < 256; x++)
+          -                        line[x * 2] = line[x * 2 + 1] = rgb6ToRgb8(buffers.framebuffer[y * 256 + x]);
+          -                    memcpy(&line[256 * 2], line, 256 * 8);
+          +        }
           +    }
           +    else if (scale > 1) {
           +        // Output the full frame in RGB8 format, upscaled
@@ -271,6 +373,7 @@ jobs:
           +        int stride3 = 256 * s3;
           +
           +        for (int y = 0; y < 192 * 2; y++) {
+          +            if (!(screens & BIT(y / 192))) continue;
           +            for (int x = 0; x < 256; x++) {
           +                uint32_t value = buffers.framebuffer[y * 256 + x];
           +                uint32_t *block = &out[(y * scale) * stride + x * scale];
@@ -288,15 +391,21 @@ jobs:
           +                }
           +                else {
           +                    fillBlock(block, stride, scale, rgb6ToRgb8(value));
-          +                }
-          +            }
+                           }
+                       }
                    }
-               }
+          -        else {
+          -            // Draw to a native resolution buffer
+          -            for (int i = 0; i < 256 * 192 * 2; i++)
+          -                out[i] = rgb6ToRgb8(buffers.framebuffer[i]);
+          +    }
           +    else {
           +        // Draw to a native resolution buffer
-          +        for (int i = 0; i < 256 * 192 * 2; i++)
+          +        for (int i = 0; i < 256 * 192 * 2; i++) {
+          +            if (!(screens & BIT(i / (256 * 192)))) continue;
           +            out[i] = rgb6ToRgb8(buffers.framebuffer[i]);
-          +    }
+                   }
+               }
            
                // Free the used buffers
                delete[] buffers.framebuffer;
@@ -312,9 +421,15 @@ jobs:
           +        uint32_t width = (gbaCrop ? 240 : ((!core->gbaMode && Settings::widescreen2D) ? Gpu2D::WS_WIDTH : 256)) * scale;
           +        uint32_t height = (gbaCrop ? 160 : (192 * 2)) * scale;
                    uint32_t size = width * height;
+          +        bool both = gbaCrop || core->gbaMode || (screens & 3) == 3;
            
                    // Blend output with the previous frame if ghosting is enabled
-          @@ -293,6 +349,10 @@ void Gpu::gbaScanline308() {
+                   for (uint32_t i = 0; i < size; i++) {
+          +            if (!both && !(screens & BIT(i / (size / 2)))) continue;
+                       uint8_t r = (((prev[i] >> 0) & 0xFF) + ((out[i] >> 0) & 0xFF)) >> 1;
+                       uint8_t g = (((prev[i] >> 8) & 0xFF) + ((out[i] >> 8) & 0xFF)) >> 1;
+                       uint8_t b = (((prev[i] >> 16) & 0xFF) + ((out[i] >> 16) & 0xFF)) >> 1;
+          @@ -293,6 +358,10 @@ void Gpu::gbaScanline308() {
                    if (frames++ >= Settings::frameskip)
                        frames = 0;
            
@@ -325,7 +440,7 @@ jobs:
                    // Stop execution here in case the frontend needs to do things
                    core->endFrame();
                    break;
-          @@ -388,13 +448,13 @@ void Gpu::scanline256() {
+          @@ -388,13 +457,13 @@ void Gpu::scanline256() {
                        switch ((dispCapCnt & 0x60000000) >> 29) { // Capture source
                        case 0: { // Source A
                            // Choose from 2D engine A or the 3D engine
@@ -342,7 +457,7 @@ jobs:
                            break;
                        }
            
-          @@ -422,9 +482,9 @@ void Gpu::scanline256() {
+          @@ -422,9 +491,9 @@ void Gpu::scanline256() {
                            }
            
                            // Choose from 2D engine A or the 3D engine
@@ -354,7 +469,7 @@ jobs:
            
                            // Get the VRAM source address for the current scanline
                            uint32_t readOffset = ((dispCapCnt & 0x0C000000) >> 11) + vCount * width * 2;
-          @@ -436,7 +496,7 @@ void Gpu::scanline256() {
+          @@ -436,7 +505,7 @@ void Gpu::scanline256() {
                            // Copy a scanline to memory
                            for (int i = 0; i < width; i++) {
                                // Get colors from the two sources
@@ -363,7 +478,7 @@ jobs:
                                uint16_t c2 = core->memory.read<uint16_t>(0, base + ((readOffset + i * 2) & 0x1FFFF));
            
                                // Blend the color values
-          @@ -527,10 +587,22 @@ void Gpu::scanline355() {
+          @@ -527,10 +596,22 @@ void Gpu::scanline355() {
                            memset(buffers.framebuffer, 0, 256 * 192 * 2 * sizeof(uint32_t));
                        }
            
@@ -389,7 +504,7 @@ jobs:
                            buffers.top3D = (powCnt1 & BIT(15));
                        }
            
-          @@ -545,6 +617,10 @@ void Gpu::scanline355() {
+          @@ -545,6 +626,10 @@ void Gpu::scanline355() {
                    if (frames++ >= Settings::frameskip)
                        frames = 0;
            
@@ -400,14 +515,32 @@ jobs:
                    // Apply cheats and stop execution in case the frontend needs to do things
                    core->actionReplay.applyCheats();
                    core->endFrame();
+          @@ -602,6 +687,7 @@ void Gpu::scanline355() {
+           }
+           
+           void Gpu::drawGbaThreaded() {
+          +    raiseThreadQos();
+               while (running.load()) {
+                   // Wait until the next scanline should start
+                   while (drawing.load() != 1) {
+          @@ -618,6 +704,7 @@ void Gpu::drawGbaThreaded() {
+           }
+           
+           void Gpu::drawThreaded() {
+          +    raiseThreadQos();
+               while (running.load()) {
+                   // Wait until the next scanline should start
+                   while (drawing.load() != 1) {
           diff --git a/src/gpu.h b/src/gpu.h
-          index 3130752..50e26f8 100644
+          index 3130752..090bc1a 100644
           --- a/src/gpu.h
           +++ b/src/gpu.h
-          @@ -39,6 +39,8 @@ public:
+          @@ -38,7 +38,9 @@ public:
+               void saveState(MemFile &file);
                void loadState(MemFile &file);
            
-               bool getFrame(uint32_t *out, bool gbaCrop);
+          -    bool getFrame(uint32_t *out, bool gbaCrop);
+          +    bool getFrame(uint32_t *out, bool gbaCrop, int screens = 3);
           +    static int getOutputScale();
           +    void setSkipNextFrame(bool skip) { skipNext = skip; }
                void invalidate3D() { dirty3D |= BIT(0); }
@@ -433,7 +566,7 @@ jobs:
                bool displayCapture = false;
                uint8_t dirty3D = 0;
           diff --git a/src/gpu_2d.cpp b/src/gpu_2d.cpp
-          index 13cb40a..c877701 100644
+          index 13cb40a..38d3fde 100644
           --- a/src/gpu_2d.cpp
           +++ b/src/gpu_2d.cpp
           @@ -83,6 +83,10 @@ void Gpu2D::loadState(MemFile &file) {
@@ -586,16 +719,18 @@ jobs:
                            uint8_t r = (*pixel >> 0) & 0x3F; r -= r * factor / 16;
                            uint8_t g = (*pixel >> 6) & 0x3F; g -= g * factor / 16;
                            uint8_t b = (*pixel >> 12) & 0x3F; b -= b * factor / 16;
-          @@ -423,6 +458,119 @@ void Gpu2D::drawScanline(int line) {
+          @@ -423,6 +458,127 @@ void Gpu2D::drawScanline(int line) {
                }
            }
            
           +void Gpu2D::drawWsMargins(int line, bool bg0) {
           +    // Draw the sides of a widescreen line, where only the 3D and the backdrop can be
           +    // This follows the same blending rules as the rest of the line, with windows extended from the nearest screen edge
+          +    // Without 3D to show there, the screen is all 2D, so leave the sides black like the sides of a normal screen
           +    uint32_t *out = &wsFramebuffer[line * WS_WIDTH];
           +    uint32_t backdrop = rgb5ToRgb6(U8TO16(palette, 0) & ~BIT(15));
-          +    uint32_t *data = (bg0 && (dispCnt & BIT(3))) ? core->gpu3DRenderer.getLine(line) : nullptr;
+          +    bool show3D = bg0 && (dispCnt & BIT(3)) && !core->gpu3DRenderer.isEmpty();
+          +    uint32_t *data = show3D ? core->gpu3DRenderer.getLine(line) : nullptr;
           +    int scale = core->gpu3DRenderer.getScale();
           +    int mode = (bldCnt >> 6) & 0x3;
           +
@@ -611,6 +746,12 @@ jobs:
           +            break;
           +
           +        case 1: { // Layers
+          +            if (!data) {
+          +                for (int v = start; v < end; v++)
+          +                    out[v] = 0;
+          +                break;
+          +            }
+          +
           +            // Get the window settings at the nearest screen edge; object windows don't reach the sides
           +            uint8_t enabled = 0xFF;
           +            if (dispCnt & 0xE000) { // Windows enabled
@@ -625,7 +766,7 @@ jobs:
           +
           +            for (int v = start; v < end; v++) {
           +                // Get the 3D pixel from where it lands when stretched across the wider screen, if 3D is shown here
-          +                uint32_t pixel = (data && (enabled & BIT(0))) ? data[(v * scale * 256) / WS_WIDTH] : 0;
+          +                uint32_t pixel = (enabled & BIT(0)) ? data[(v * scale * 256) / WS_WIDTH] : 0;
           +
           +                if (pixel & 0xFC0000) { // 3D on top of the backdrop
           +                    if (bldCnt & BIT(8 + 5)) { // Backdrop is blendable
@@ -706,7 +847,7 @@ jobs:
            void Gpu2D::drawBgPixel(int bg, int line, int x, uint32_t pixel) {
                // Skip the pixel if it's in the bounds of a window that has its layer disabled
                if (dispCnt & 0xE000) { // Windows enabled
-          @@ -485,14 +633,24 @@ void Gpu2D::drawObjPixel(int line, int x, uint32_t pixel, int8_t priority) {
+          @@ -485,14 +641,24 @@ void Gpu2D::drawObjPixel(int line, int x, uint32_t pixel, int8_t priority) {
            template <bool gbaMode> void Gpu2D::drawText(int bg, int line) {
                // If 3D is enabled, override BG0 in text mode
                if (!gbaMode && bg == 0 && (dispCnt & BIT(3))) {
@@ -856,10 +997,10 @@ jobs:
            
                GXState state = GX_IDLE;
           diff --git a/src/gpu_3d_renderer.cpp b/src/gpu_3d_renderer.cpp
-          index 224ce57..1ee4fbb 100644
+          index 224ce57..6e0004e 100644
           --- a/src/gpu_3d_renderer.cpp
           +++ b/src/gpu_3d_renderer.cpp
-          @@ -17,6 +17,7 @@
+          @@ -17,16 +17,39 @@
                along with NooDS. If not, see <https://www.gnu.org/licenses/>.
            */
            
@@ -867,16 +1008,40 @@ jobs:
            #include <cstring>
            #include <vector>
            
-          @@ -25,7 +26,7 @@
+           #include "core.h"
+          +#include "thread_qos.h"
+          +
+          +// Scanlines next to each other can be finished on different threads at the same time, and edge marking
+          +// reads the polygon IDs of the scanlines above and below while writing edge alpha to its own scanline
+          +// The IDs never change there, but the words are shared, so access them atomically (free on real CPUs)
+          +static inline uint32_t sharedLoad(const uint32_t *value) {
+          +#ifdef __GNUC__
+          +    return __atomic_load_n(value, __ATOMIC_RELAXED);
+          +#else
+          +    return *value;
+          +#endif
+          +}
+          +
+          +static inline void sharedStore(uint32_t *value, uint32_t data) {
+          +#ifdef __GNUC__
+          +    __atomic_store_n(value, data, __ATOMIC_RELAXED);
+          +#else
+          +    *value = data;
+          +#endif
+          +}
+           
            Gpu3DRenderer::Gpu3DRenderer(Core *core): core(core) {
                // Mark the scanlines as ready to start
                // This is mainly in case 3D is requested before the threads have a chance to start
           -    for (int i = 0; i < 192 * 2; i++)
-          +    for (int i = 0; i < MAX_LINES; i++)
+          +    for (int i = 0; i < MAX_LINES; i++) {
                    ready[i].store(3);
+          +        finishing[i].store(true);
+          +    }
            }
            
-          @@ -71,10 +72,11 @@ uint32_t Gpu3DRenderer::rgba5ToRgba6(uint32_t color) {
+           Gpu3DRenderer::~Gpu3DRenderer() {
+          @@ -71,52 +94,48 @@ uint32_t Gpu3DRenderer::rgba5ToRgba6(uint32_t color) {
            }
            
            uint32_t *Gpu3DRenderer::getLine(int line) {
@@ -892,19 +1057,54 @@ jobs:
                    return data;
                }
            
-          @@ -84,7 +86,7 @@ uint32_t *Gpu3DRenderer::getLine(int line) {
-           uint32_t *Gpu3DRenderer::getLine1(int line) {
-               // If a thread is falling behind, see if this thread can help out instead of waiting around
-               // Threads go back for the final pass after drawing their next scanline, so check 2 scanlines ahead
-          -    if (ready[line].load() < 3 && line + activeThreads * 2 < (192 << resShift)) {
-          +    if (ready[line].load() < 3 && line + activeThreads * 2 < 192 * resScale) {
-                   int next = line + activeThreads * 2;
-                   switch (ready[next].exchange(1)) {
-                   case 0:
-          @@ -108,15 +110,15 @@ uint32_t *Gpu3DRenderer::getLine1(int line) {
+               return getLine1(line);
+           }
            
-               // Wait until a scanline is ready, and then return it
-               while (ready[line].load() < 3) std::this_thread::yield();
+          -uint32_t *Gpu3DRenderer::getLine1(int line) {
+          -    // If a thread is falling behind, see if this thread can help out instead of waiting around
+          -    // Threads go back for the final pass after drawing their next scanline, so check 2 scanlines ahead
+          -    if (ready[line].load() < 3 && line + activeThreads * 2 < (192 << resShift)) {
+          -        int next = line + activeThreads * 2;
+          -        switch (ready[next].exchange(1)) {
+          -        case 0:
+          -            // Draw the scanline if it hasn't been started yet
+          -            drawScanline1(next);
+          -            ready[next].store(2);
+          -            break;
+          -
+          -        case 2:
+          -            // If the thread somehow caught up, restore the scanline's state
+          -            if (ready[next].exchange(2) == 3)
+          -                ready[next].store(3);
+          -            break;
+          +bool Gpu3DRenderer::isEmpty() {
+          +    // Check if the 3D image is only a fully transparent clear color, with nothing drawn or fogged on it
+          +    return core->gpu3D.polygonCountOut == 0 && !(clearColor & 0x001F0000) && !(disp3DCnt & BIT(14)) &&
+          +        !((disp3DCnt & BIT(7)) && (clearColor & BIT(15)));
+          +}
+           
+          -        case 3:
+          -            // If the thread somehow caught up, restore the scanline's state
+          -            ready[next].store(3);
+          -            break;
+          +uint32_t *Gpu3DRenderer::getLine1(int line) {
+          +    // If the threads are behind, help out instead of waiting around: draw the next scanline nobody has
+          +    // started if it's close, and finish this one if it's ready to be
+          +    int end = 192 * resScale;
+          +    while (ready[line].load() < 3) {
+          +        int next = nextDraw.load();
+          +        if (next <= line + activeThreads * 2 + 1 && next < end) {
+          +            if (nextDraw.compare_exchange_strong(next, next + 1))
+          +                drawNext(next);
+          +            continue;
+                   }
+          +
+          +        if (!tryFinish(line))
+          +            std::this_thread::yield();
+               }
+           
+          -    // Wait until a scanline is ready, and then return it
+          -    while (ready[line].load() < 3) std::this_thread::yield();
           -    return &framebuffer[0][line * 256 * 2];
           +    return &framebuffer[0][line * STRIDE];
            }
@@ -920,7 +1120,7 @@ jobs:
            
                        _Polygon *polygon = &core->gpu3D.polygonsOut[i];
                        for (int j = 0; j < polygon->size; j++) {
-          @@ -129,8 +131,10 @@ void Gpu3DRenderer::drawScanline(int line) {
+          @@ -129,8 +148,10 @@ void Gpu3DRenderer::drawScanline(int line) {
                        if (polygonTop[i] == polygonBot[i]) polygonBot[i]++;
                    }
            
@@ -933,16 +1133,21 @@ jobs:
            
                    // Clean up any existing threads
                    for (size_t i = 0; i < threads.size(); i++) {
-          @@ -142,7 +146,7 @@ void Gpu3DRenderer::drawScanline(int line) {
+          @@ -142,8 +163,12 @@ void Gpu3DRenderer::drawScanline(int line) {
                    // Set up threaded 3D rendering if enabled
                    if ((activeThreads = Settings::threaded3D & 0xF)) {
                        // Mark the scanlines as not ready
           -            for (int i = 0; i < (192 << resShift); i++)
-          +            for (int i = 0; i < 192 * resScale; i++)
+          +            for (int i = 0; i < 192 * resScale; i++) {
                            ready[i].store(0);
+          +                finishing[i].store(false);
+          +            }
+          +            nextDraw.store(0);
+          +            nextUnfinished.store(0);
            
                        // Create threads to draw the scanlines
-          @@ -153,12 +157,13 @@ void Gpu3DRenderer::drawScanline(int line) {
+                       for (uint8_t i = 0; i < activeThreads; i++)
+          @@ -153,12 +178,13 @@ void Gpu3DRenderer::drawScanline(int line) {
            
                // Draw scanlines normally when threading is disabled
                if (activeThreads == 0) {
@@ -960,25 +1165,95 @@ jobs:
                        }
                    }
                    else {
-          @@ -174,7 +179,7 @@ void Gpu3DRenderer::drawThreaded(int thread) {
-               // Draw the 3D scanlines in a threaded sequence
-               // The amount of scanlines skipped per thread depends on the number of active threads
-               // Together, they render the entire 3D image
+          @@ -171,45 +197,52 @@ void Gpu3DRenderer::drawScanline(int line) {
+           }
+           
+           void Gpu3DRenderer::drawThreaded(int thread) {
+          -    // Draw the 3D scanlines in a threaded sequence
+          -    // The amount of scanlines skipped per thread depends on the number of active threads
+          -    // Together, they render the entire 3D image
           -    int i, end = 192 << resShift;
-          +    int i, end = 192 * resScale;
-               for (i = thread; i < end; i += activeThreads) {
-                   switch (ready[i].exchange(1)) {
-                   case 0:
-          @@ -204,7 +209,7 @@ void Gpu3DRenderer::drawThreaded(int thread) {
-               int prev = i - activeThreads;
+          -    for (i = thread; i < end; i += activeThreads) {
+          -        switch (ready[i].exchange(1)) {
+          -        case 0:
+          -            // Draw a scanline if it hasn't been started, save for the final pass
+          -            drawScanline1(i);
+          -            ready[i].store(2);
+          -            break;
+          -
+          -        case 2:
+          -            // Restore the scanline's state if it was already drawn
+          -            ready[i].store(2);
+          -            break;
+          -        }
+          -
+          -        if (i < activeThreads) continue;
+          -        int prev = i - activeThreads;
+          -
+          -        // Wait for this thread's previous scanline and its surrounding scanlines to be drawn
+          -        while ((prev > 0 && ready[prev - 1].load() < 2) || ready[prev].load() < 2 || ready[prev + 1].load() < 2)
+          +    // Draw the 3D scanlines together with the other threads, each taking the next scanline that
+          +    // hasn't been started, so faster cores draw more of them and a slow thread can't hold up the rest
+          +    raiseThreadQos();
+          +    int end = 192 * resScale;
+          +    int ahead = activeThreads * 4 + 4;
+          +    while (true) {
+          +        // Don't get too far past the first scanline that isn't finished; if a thread holding it isn't
+          +        // running, the others give way instead of taking the cores it needs
+          +        int line = nextDraw.load();
+          +        if (line >= end) break;
+          +        if (line >= nextUnfinished.load() + ahead) {
+                       std::this_thread::yield();
+          -
+          -        // Finish this thread's previous scanline
+          -        finishScanline(prev);
+          -        ready[prev].store(3);
+          +            continue;
+          +        }
+          +        if (nextDraw.compare_exchange_weak(line, line + 1))
+          +            drawNext(line);
+               }
+          +}
            
-               // Wait for this thread's final scanline and its surrounding scanlines to be drawn
+          -    int prev = i - activeThreads;
+          -
+          -    // Wait for this thread's final scanline and its surrounding scanlines to be drawn
           -    while (ready[prev - 1].load() < 2 || ready[prev].load() < 2 || (prev < 191 && ready[prev + 1].load() < 2))
-          +    while (ready[prev - 1].load() < 2 || ready[prev].load() < 2 || (prev < end - 1 && ready[prev + 1].load() < 2))
-                   std::this_thread::yield();
+          -        std::this_thread::yield();
+          +void Gpu3DRenderer::drawNext(int line) {
+          +    // Draw a scanline that this thread has taken, then finish it and the scanlines next to it if this
+          +    // was the last one they were waiting on; each is finished once it and its neighbours are drawn
+          +    drawScanline1(line);
+          +    ready[line].store(2);
+          +    if (line > 0) tryFinish(line - 1);
+          +    tryFinish(line);
+          +    if (line + 1 < 192 * resScale) tryFinish(line + 1);
+          +}
            
-               // Finish this thread's final scanline
-          @@ -221,7 +226,7 @@ void Gpu3DRenderer::drawScanline1(int line) {
+          -    // Finish this thread's final scanline
+          -    finishScanline(prev);
+          -    ready[prev].store(3);
+          +bool Gpu3DRenderer::tryFinish(int line) {
+          +    // Finish a scanline if it and its neighbours are drawn and no other thread has claimed it
+          +    int end = 192 * resScale;
+          +    if (ready[line].load() != 2 || (line > 0 && ready[line - 1].load() < 2) ||
+          +        (line + 1 < end && ready[line + 1].load() < 2) || finishing[line].exchange(true))
+          +        return false;
+          +
+          +    finishScanline(line);
+          +    ready[line].store(3);
+          +
+          +    // Move past the scanlines at the start that are finished now
+          +    int first = nextUnfinished.load();
+          +    while (first < end && ready[first].load() == 3) {
+          +        if (nextUnfinished.compare_exchange_weak(first, first + 1))
+          +            first++;
+          +    }
+          +    return true;
+           }
+           
+           void Gpu3DRenderer::drawScanline1(int line) {
+          @@ -221,7 +254,7 @@ void Gpu3DRenderer::drawScanline1(int line) {
                    (0x3F << 15) | (((clearColor & 0x001F0000) && ((clearColor & 0x001F0000) >> 16) < 31) << 12);
            
                // Clear the scanline buffers with the clear values
@@ -987,7 +1262,7 @@ jobs:
                for (int i = start; i < end; i++) {
                    framebuffer[0][i] = color;
                    depthBuffer[0][i] = depth;
-          @@ -254,26 +259,26 @@ void Gpu3DRenderer::drawScanline1(int line) {
+          @@ -254,33 +287,33 @@ void Gpu3DRenderer::drawScanline1(int line) {
            void Gpu3DRenderer::finishScanline(int line) {
                // Perform edge marking if enabled
                if (disp3DCnt & BIT(5)) {
@@ -1008,8 +1283,8 @@ jobs:
           -                    ((line < h) ? attribBuffer[0][i + 512] : (clearColor >> 24)) & 0x3F // Down
           +                    (((i - offset) > 0) ? attribBuffer[0][i - 1] : (clearColor >> 24)) & 0x3F, // Left
           +                    (((i - offset) < w) ? attribBuffer[0][i + 1] : (clearColor >> 24)) & 0x3F, // Right
-          +                    ((line > 0) ? attribBuffer[0][i - STRIDE] : (clearColor >> 24)) & 0x3F, // Up
-          +                    ((line < h) ? attribBuffer[0][i + STRIDE] : (clearColor >> 24)) & 0x3F // Down
+          +                    ((line > 0) ? sharedLoad(&attribBuffer[0][i - STRIDE]) : (clearColor >> 24)) & 0x3F, // Up
+          +                    ((line < h) ? sharedLoad(&attribBuffer[0][i + STRIDE]) : (clearColor >> 24)) & 0x3F // Down
                            };
            
                            // Get the depth values of the surrounding pixels
@@ -1025,7 +1300,15 @@ jobs:
                            };
            
                            // Check the surrounding pixels, and mark the edge if at least one has a different ID and greater depth
-          @@ -294,7 +299,7 @@ void Gpu3DRenderer::finishScanline(int line) {
+                           for (int j = 0; j < 4; j++) {
+                               if ((attribBuffer[0][i] & 0x3F) != id[j] && depthBuffer[0][i] < depth[j]) {
+                                   framebuffer[0][i] = BIT(26) | rgba5ToRgba6((0x1F << 15) | edgeColor[(attribBuffer[0][i] & 0x3F) >> 3]);
+          -                        attribBuffer[0][i] = (attribBuffer[0][i] & ~(0x3F << 15)) | (0x20 << 15);
+          +                        sharedStore(&attribBuffer[0][i], (attribBuffer[0][i] & ~(0x3F << 15)) | (0x20 << 15));
+                                   break;
+                               }
+                           }
+          @@ -294,7 +327,7 @@ void Gpu3DRenderer::finishScanline(int line) {
                    int fogStep = 0x400 >> ((disp3DCnt & 0x0F00) >> 8);
            
                    for (int layer = 0; layer < ((disp3DCnt & BIT(4)) ? 2 : 1); layer++) { // Apply to the back layer as well if anti-aliased
@@ -1034,7 +1317,7 @@ jobs:
                        for (int i = start; i < end; i++) {
                            if (attribBuffer[layer][i] & BIT(13)) { // Fog bit
                                // Determine the fog table index for the current pixel's depth
-          @@ -335,7 +340,7 @@ void Gpu3DRenderer::finishScanline(int line) {
+          @@ -335,7 +368,7 @@ void Gpu3DRenderer::finishScanline(int line) {
            
                // Perform anti-aliasing if enabled
                if (disp3DCnt & BIT(4)) {
@@ -1043,7 +1326,7 @@ jobs:
                    for (int i = start; i < end; i++) {
                        if (((attribBuffer[0][i] >> 15) & 0x3F) < 0x3F) { // Edge not opaque
                            // Blend with the lower pixel, or simply set the alpha if the lower pixel has alpha 0
-          @@ -360,15 +365,22 @@ uint8_t *Gpu3DRenderer::getPalette(uint32_t address) {
+          @@ -360,15 +393,22 @@ uint8_t *Gpu3DRenderer::getPalette(uint32_t address) {
                return slot ? &slot[address & 0x3FFF] : nullptr;
            }
            
@@ -1068,7 +1351,7 @@ jobs:
            }
            
            uint32_t Gpu3DRenderer::interpolateLinRev(uint32_t v1, uint32_t v2, uint32_t x1, uint32_t x, uint32_t x2) {
-          @@ -377,9 +389,9 @@ uint32_t Gpu3DRenderer::interpolateLinRev(uint32_t v1, uint32_t v2, uint32_t x1,
+          @@ -377,9 +417,9 @@ uint32_t Gpu3DRenderer::interpolateLinRev(uint32_t v1, uint32_t v2, uint32_t x1,
            
                // Linearly interpolate a new value between the min and max values (reverse formula)
                if (v1 <= v2)
@@ -1080,7 +1363,7 @@ jobs:
            }
            
            uint32_t Gpu3DRenderer::interpolateFactor(uint32_t factor, uint32_t shift, uint32_t v1, uint32_t v2) {
-          @@ -898,7 +910,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
+          @@ -898,7 +938,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
                if (polygon->mode == 3 && polygon->id == 0) { // Shadow mask polygon
                    // Clear the stencil buffer at the start of a shadow mask polygon group
                    if (!stencilClear[line]) {
@@ -1089,7 +1372,7 @@ jobs:
                        stencilClear[line] = true;
                    }
                }
-          @@ -933,11 +945,11 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
+          @@ -933,11 +973,11 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
                        x = x3;
            
                    // Invalid viewports can cause out-of-bounds vertices, so only draw within bounds
@@ -1103,7 +1386,7 @@ jobs:
            
                    // Calculate the interpolation factor with a precision of 8 bits for polygon fills
                    uint32_t factor;
-          @@ -947,7 +959,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
+          @@ -947,7 +987,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
                        factor = 0;
                    else if (x >= x4) // Clamp max
                        factor = (1 << 8);
@@ -1113,10 +1396,10 @@ jobs:
                    else // 32-bit
                        factor = ((we[0] * (x - x1)) << 8) / (we[1] * (x4 - x) + we[0] * (x - x1));
           diff --git a/src/gpu_3d_renderer.h b/src/gpu_3d_renderer.h
-          index 9437f46..4e6c24f 100644
+          index 9437f46..af6c034 100644
           --- a/src/gpu_3d_renderer.h
           +++ b/src/gpu_3d_renderer.h
-          @@ -38,8 +38,15 @@ public:
+          @@ -38,8 +38,16 @@ public:
                void saveState(MemFile &file);
                void loadState(MemFile &file);
            
@@ -1129,10 +1412,11 @@ jobs:
                void drawScanline(int line);
                uint32_t *getLine(int line);
           +    int getScale() { return resScale; }
+          +    bool isEmpty();
            
                uint16_t readDisp3DCnt() { return disp3DCnt; }
            
-          @@ -55,19 +62,19 @@ public:
+          @@ -55,19 +63,22 @@ public:
            private:
                Core *core;
            
@@ -1156,11 +1440,193 @@ jobs:
                std::vector<std::thread*> threads;
           -    std::atomic<int> ready[192 * 2];
           +    std::atomic<int> ready[MAX_LINES];
+          +    std::atomic<bool> finishing[MAX_LINES];
+          +    std::atomic<int> nextDraw{0};
+          +    std::atomic<int> nextUnfinished{0};
            
                uint16_t disp3DCnt = 0;
                uint16_t edgeColor[8] = {};
+          @@ -83,6 +94,8 @@ private:
+               uint32_t *getLine1(int line);
+           
+               void drawThreaded(int thread);
+          +    void drawNext(int line);
+          +    bool tryFinish(int line);
+               void drawScanline1(int line);
+               void finishScanline(int line);
+           
+          diff --git a/src/libretro/dynamic_res.h b/src/libretro/dynamic_res.h
+          new file mode 100644
+          index 0000000..7aed817
+          --- /dev/null
+          +++ b/src/libretro/dynamic_res.h
+          @@ -0,0 +1,164 @@
+          +#pragma once
+          +
+          +#include <algorithm>
+          +
+          +// Dynamic 3D resolution: steps the high-res 3D scale down one level when frames take too long to run,
+          +// and back up when the next level should still leave room, between a lowest and a highest scale.
+          +// It's fed the run time of each normal-speed frame that gets drawn.
+          +//
+          +// Going down: when most of the last half second of frames ran over 90% of the time a frame has.
+          +// Going up: when the next scale up is expected to stay under 75% of that, for a while. How much more
+          +// a frame costs one scale up is learned from the frames on both sides of each change, starting from
+          +// a guess. If a step up has to be undone soon after, the wait before the next try doubles (up to 30
+          +// seconds), and it relaxes again after a long time without trouble.
+          +class DynamicRes
+          +{
+          +public:
+          +  int scale = 1;
+          +
+          +  // Start over with new limits, at the highest scale
+          +  void reset(int lowest, int highest)
+          +  {
+          +    high = std::max(highest, 1);
+          +    low = std::max(std::min(lowest, high), 1);
+          +    scale = high;
+          +    for (int i = 0; i < 8; i++)
+          +      ratios[i] = 0.0;
+          +    upWait = (int)UP_WAIT_MIN;
+          +    restart();
+          +  }
+          +
+          +  // Throw away recent measurements, such as after fast-forward, without changing the scale
+          +  void restart()
+          +  {
+          +    heavyBits = 0;
+          +    lightFrames = 0;
+          +    settle = SETTLE_FRAMES;
+          +    stable = 0;
+          +    sinceUp = -1;
+          +    learnFrom = 0;
+          +    avg = 0.0;
+          +  }
+          +
+          +  // Take one frame's run time and the time a frame has, in the same units
+          +  // Returns true if the scale changed
+          +  bool update(double frameTime, double budget)
+          +  {
+          +    if (high <= low || budget <= 0.0)
+          +      return false;
+          +
+          +    // Let the new scale settle before measuring; the first frames after a change are partly at the old one
+          +    if (settle > 0)
+          +    {
+          +      if (--settle == 0)
+          +        avg = frameTime;
+          +      return false;
+          +    }
+          +
+          +    avg += (frameTime - avg) / 8.0;
+          +    stable++;
+          +    if (sinceUp >= 0)
+          +      sinceUp++;
+          +
+          +    // Learn how much more a frame costs one scale up, now that the new scale has run for a bit
+          +    if (learnFrom && stable == LEARN_FRAMES && learnAvg > 0.0 && avg > 0.0)
+          +    {
+          +      int lower = std::min(learnFrom, scale);
+          +      double ratio = (scale > learnFrom) ? (avg / learnAvg) : (learnAvg / avg);
+          +      ratios[lower] = std::max(1.0, std::min(ratio, pixelRatio(lower)));
+          +      learnFrom = 0;
+          +    }
+          +
+          +    // Step down when most of the recent frames ran over the limit
+          +    heavyBits = ((heavyBits << 1) | (frameTime > budget * DOWN_LIMIT ? 1u : 0u)) & WINDOW_MASK;
+          +    if (scale > low && countBits(heavyBits) >= HEAVY_FRAMES)
+          +    {
+          +      // A step up that didn't hold: wait longer before trying again
+          +      if (sinceUp >= 0 && sinceUp < FAILED_UP_FRAMES)
+          +        upWait = (upWait * 2 < (int)UP_WAIT_MAX) ? (upWait * 2) : (int)UP_WAIT_MAX;
+          +      change(scale - 1);
+          +      return true;
+          +    }
+          +
+          +    if (scale < high)
+          +    {
+          +      // Step up when the next scale should stay under the limit, for long enough
+          +      double ratio = ratios[scale] ? ratios[scale] : guessRatio(scale);
+          +      lightFrames = (avg * ratio < budget * UP_LIMIT) ? (lightFrames + 1) : 0;
+          +      if (lightFrames >= upWait)
+          +      {
+          +        change(scale + 1);
+          +        sinceUp = 0;
+          +        return true;
+          +      }
+          +    }
+          +
+          +    // After a long time without trouble, don't wait as long before trying to go up
+          +    if (stable % RELAX_FRAMES == 0)
+          +      upWait = (upWait / 2 > (int)UP_WAIT_MIN) ? (upWait / 2) : (int)UP_WAIT_MIN;
+          +    return false;
+          +  }
+          +
+          +private:
+          +  // Limits, as parts of the time a frame has
+          +  static constexpr double DOWN_LIMIT = 0.90;
+          +  static constexpr double UP_LIMIT = 0.75;
+          +
+          +  // Frame counts (at 60 fps, 30 frames is half a second)
+          +  enum
+          +  {
+          +    HEAVY_FRAMES = 18,      // frames over the limit, out of the last 30, to step down
+          +    SETTLE_FRAMES = 10,     // frames to skip after a change
+          +    LEARN_FRAMES = 15,      // frames to measure after a change before learning from it
+          +    UP_WAIT_MIN = 120,      // frames with room to spare before stepping up
+          +    UP_WAIT_MAX = 1800,
+          +    FAILED_UP_FRAMES = 300, // a step down this soon after a step up means the step up didn't hold
+          +    RELAX_FRAMES = 1800     // frames without a change before the wait gets shorter again
+          +  };
+          +  static const unsigned WINDOW_MASK = (1u << 30) - 1; // the last 30 frames
+          +
+          +  int low = 1, high = 1;
+          +  unsigned heavyBits = 0;
+          +  int lightFrames = 0;
+          +  int settle = 0;
+          +  int stable = 0;
+          +  int sinceUp = -1;
+          +  int upWait = (int)UP_WAIT_MIN;
+          +  int learnFrom = 0;
+          +  double learnAvg = 0.0;
+          +  double avg = 0.0;
+          +  double ratios[8] = {}; // learned cost of scale s + 1 over scale s, 0 if not known yet
+          +
+          +  void change(int newScale)
+          +  {
+          +    // Remember where this came from, to learn from the frames after the change
+          +    learnFrom = scale;
+          +    learnAvg = avg;
+          +    scale = newScale;
+          +    heavyBits = 0;
+          +    lightFrames = 0;
+          +    settle = SETTLE_FRAMES;
+          +    stable = 0;
+          +    sinceUp = -1;
+          +  }
+          +
+          +  static double pixelRatio(int s)
+          +  {
+          +    // How much more there is to draw one scale up
+          +    return double(s + 1) * (s + 1) / (double(s) * s);
+          +  }
+          +
+          +  static double guessRatio(int s)
+          +  {
+          +    // Until it's measured, guess that most of a frame's time is spent drawing
+          +    return 1.0 + 0.8 * (pixelRatio(s) - 1.0);
+          +  }
+          +
+          +  static int countBits(unsigned bits)
+          +  {
+          +    int count = 0;
+          +    for (; bits; bits &= bits - 1)
+          +      count++;
+          +    return count;
+          +  }
+          +};
           diff --git a/src/libretro/libretro.cpp b/src/libretro/libretro.cpp
-          index 68f70b0..82ce74e 100644
+          index 68f70b0..354d445 100644
           --- a/src/libretro/libretro.cpp
           +++ b/src/libretro/libretro.cpp
           @@ -1,5 +1,7 @@
@@ -1171,43 +1637,63 @@ jobs:
            #include <cstring>
            #include <chrono>
            #include <sstream>
-          @@ -65,6 +67,15 @@ static bool screenSwapped;
+          @@ -8,6 +10,8 @@
+           #include "savestate.h"
+           
+           #include "../common/screen_layout.h"
+          +#include "dynamic_res.h"
+          +#include "tv_screen.h"
+           #include "../settings.h"
+           #include "../core.h"
+           #include "../defines.h"
+          @@ -65,6 +69,30 @@ static bool screenSwapped;
            static bool swapScreens;
            static bool screenTouched;
            
           +static int ffFrameskipFps = 60; // fast-forward frameskip, 0 = disabled
           +static bool widescreenOption = false; // widescreen cheat mode, applied in updateScreenLayout
           +static int mainScale3D = 1; // High Resolution 3D option
-          +static int toggleScale3D = 0; // scale the L3 button switches to, 0 = disabled
-          +static bool toggleActive = false; // whether the L3 button has switched to toggleScale3D
-          +static bool togglePressed = false;
+          +static int dynamicResLowest = 0; // lowest scale dynamic 3D resolution may drop to, 0 = disabled
+          +static DynamicRes dynamicRes;
+          +static int dynamicLow = 0, dynamicHigh = 0; // the scales dynamic resolution moves between
+          +static bool tvOption = false; // show the top screen on a TV connected to an iPhone (experimental)
+          +static bool tvMode = false; // whether the top screen is on the TV now, with only the bottom one shown here
+          +static int tvWaitFrames = 0; // frames since the TV option was turned on without a TV picture
+          +
+          +// Whether dynamic 3D resolution has room to move
+          +static bool dynamicResActive()
+          +{
+          +  return dynamicResLowest && dynamicHigh > dynamicLow;
+          +}
+          +
+          +// The 3D scale to use now: the dynamic scale if that's active, otherwise the High Resolution 3D option
+          +static int currentScale3D()
+          +{
+          +  return dynamicResActive() ? dynamicRes.scale : mainScale3D;
+          +}
           +static bool canDupe = false;
           +static std::chrono::steady_clock::duration ffDrawCost{}; // average time to run a frame that gets drawn
           +
            static auto cursorTimeout = 0;
            static auto cursorMovedAt = std::chrono::steady_clock::now();
            static bool cursorVisible = false;
-          @@ -272,6 +283,7 @@ static void initInput(void)
-               { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2, "Microphone" },
-               { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2, "Swap screens" },
-               { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3, "Touch joystick" },
-          +    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3, "Toggle 3D resolution" },
-               { 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Touch joystick X" },
-               { 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Touch joystick Y" },
-               { 0 },
-          @@ -291,7 +303,10 @@ static void initConfig()
+          @@ -291,7 +319,14 @@ static void initConfig()
                { "noods_arm7Hle", "ARM7 HLE; disabled|enabled" },
                { "noods_threaded2D", "Threaded 2D; enabled|disabled" },
                { "noods_threaded3D", "Threaded 3D; 1 Thread|2 Threads|3 Threads|4 Threads|Disabled" },
           -    { "noods_highRes3D", "High Resolution 3D; disabled|enabled" },
           +    { "noods_highRes3D", "High Resolution 3D; disabled|2x|3x|4x|5x|6x" },
-          +    { "noods_resToggle", "L3 Toggles 3D Resolution To; 2x|3x|4x|5x|6x|1x|disabled" },
+          +    { "noods_dynamicRes", "Dynamic 3D Resolution; disabled|down to 2x|down to 3x|down to 1x" },
+          +    { "noods_audioSmoothing", "Audio Smoothing; disabled|cubic|linear" },
           +    { "noods_ffFrameskip", "Fast-Forward Frameskip; 60 fps|30 fps|20 fps|15 fps|disabled" },
           +    { "noods_widescreen", "Widescreen Cheat Mode; disabled|enabled" },
+          +#ifdef NOODS_TV_SCREEN
+          +    { "noods_tvTopScreen", "TV Shows Top Screen (experimental); disabled|enabled" },
+          +#endif
                { "noods_screenArrangement", "Screen Arrangement; Automatic|Vertical|Horizontal|Single Screen" },
                { "noods_screenRotation", "Screen Rotation; Normal|Rotated Left|Rotated Right" },
                { "noods_screenSizing", "Screen Sizing; Even|Enlarge Top|Enlarge Bottom" },
-          @@ -331,7 +346,24 @@ static void updateConfig()
+          @@ -331,7 +366,50 @@ static void updateConfig()
              Settings::arm7Hle = fetchVariableBool("noods_arm7Hle", false);
              Settings::threaded2D = fetchVariableBool("noods_threaded2D", true);
              Settings::threaded3D = fetchVariableEnum("noods_threaded3D", {"Disabled", "1 Thread", "2 Threads", "3 Threads", "4 Threads"}, 1);
@@ -1218,22 +1704,48 @@ jobs:
           +    int scale = (highRes3D == "enabled") ? 2 : atoi(highRes3D.c_str());
           +    mainScale3D = std::min(std::max(scale, 1), (int)Gpu3DRenderer::MAX_SCALE);
           +
-          +    // L3 flips between that scale and this one; "disabled" turns the button off
-          +    std::string resToggle = fetchVariable("noods_resToggle", "2x");
-          +    toggleScale3D = std::min(std::max(atoi(resToggle.c_str()), 0), (int)Gpu3DRenderer::MAX_SCALE);
-          +    if (!toggleScale3D) toggleActive = false;
-          +    Settings::highRes3D = (toggleActive ? toggleScale3D : mainScale3D) - 1;
+          +    // Dynamic resolution moves between its lowest scale and the High Resolution 3D option
+          +    // Values are "down to 2x" etc.; "enabled" was the old name for down to 2x
+          +    // Start it over from the top when those change
+          +    std::string dynamic = fetchVariable("noods_dynamicRes", "disabled");
+          +    const std::string prefix = "down to ";
+          +    if (dynamic == "enabled")
+          +      dynamicResLowest = 2;
+          +    else if (dynamic.compare(0, prefix.size(), prefix) == 0)
+          +      dynamicResLowest = std::min(std::max(atoi(dynamic.c_str() + prefix.size()), 1), (int)Gpu3DRenderer::MAX_SCALE);
+          +    else
+          +      dynamicResLowest = 0;
+          +
+          +    int low = std::min(dynamicResLowest, mainScale3D);
+          +    if (!dynamicResLowest)
+          +    {
+          +      dynamicLow = dynamicHigh = 0;
+          +    }
+          +    else if (low != dynamicLow || mainScale3D != dynamicHigh)
+          +    {
+          +      dynamicRes.reset(low, mainScale3D);
+          +      dynamicLow = low;
+          +      dynamicHigh = mainScale3D;
+          +    }
+          +    Settings::highRes3D = currentScale3D() - 1;
           +  }
+          +
+          +  // Audio smoothing: 0 = off, 1 = cubic, 2 = linear
+          +  Settings::audioInterpolation = fetchVariableEnum("noods_audioSmoothing", {"disabled", "cubic", "linear"});
+          +  if (Settings::audioInterpolation > 2) Settings::audioInterpolation = 0;
           +  {
           +    // Values are "60 fps" etc. or "disabled"
           +    std::string ffFrameskip = fetchVariable("noods_ffFrameskip", "60 fps");
           +    ffFrameskipFps = std::max(atoi(ffFrameskip.c_str()), 0);
           +  }
           +  widescreenOption = fetchVariableBool("noods_widescreen", false);
+          +#ifdef NOODS_TV_SCREEN
+          +  tvOption = fetchVariableBool("noods_tvTopScreen", false);
+          +#endif
              Settings::screenFilter = fetchVariableEnum("noods_screenFilter", {"Nearest", "Upscaled", "Linear"});
              Settings::screenGhost = fetchVariableBool("noods_screenGhost", false);
              Settings::emulateAudio = fetchVariableBool("noods_emulateAudio", true);
-          @@ -356,10 +388,53 @@ static void updateConfig()
+          @@ -356,17 +434,63 @@ static void updateConfig()
              envCallback(RETRO_ENVIRONMENT_SET_ROTATION, &screenRotation);
            }
            
@@ -1279,15 +1791,43 @@ jobs:
            {
              int screenSizing = 0; int screenWidth = 0; int screenHeight = 0;
            
+          -  if (screenArrangement == 1 && screenRotation && ScreenLayout::screenSizing)
           +  // Widescreen cheat mode: 16:9 screens, with the 3D stretched across them and the 2D kept at its
           +  // normal shape in the middle (for widescreen cheats, which draw a wider view into the normal 3D)
           +  Settings::widescreen2D = widescreenOption && screenRotation == 0 && !gbaModeEnabled;
-          +  ScreenLayout::aspectRatio = Settings::widescreen2D ? 2 : 0;
           +
-             if (screenArrangement == 1 && screenRotation && ScreenLayout::screenSizing)
+          +  // With the top screen on the TV, only the bottom screen is shown here, at its normal shape
+          +  int arrangement = tvMode ? 3 : screenArrangement;
+          +  ScreenLayout::aspectRatio = (Settings::widescreen2D && !tvMode) ? 2 : 0;
+          +
+          +  if (arrangement == 1 && screenRotation && ScreenLayout::screenSizing)
              {
                screenSizing = ScreenLayout::screenSizing;
-          @@ -415,16 +490,7 @@ static void updateScreenLayout()
+               ScreenLayout::screenSizing = screenSizing == 2 ? 1 : 2;
+             }
+           
+          -  ScreenLayout::screenArrangement = screenRotation ? arrangeMap[screenArrangement] : screenArrangement;
+          +  ScreenLayout::screenArrangement = screenRotation ? arrangeMap[arrangement] : arrangement;
+             ScreenLayout::screenRotation = rotationMap[0];
+             ScreenLayout::screenPosition = positionMap[ScreenLayout::screenArrangement][screenPosition];
+             ScreenLayout::screenPosition = viewPositionMap[screenRotation][ScreenLayout::screenPosition];
+          @@ -394,13 +518,13 @@ static void updateScreenLayout()
+               layout.minHeight = layout.winHeight;
+             }
+           
+          -  if (screenArrangement == 1 && screenRotation)
+          +  if (arrangement == 1 && screenRotation)
+             {
+               ScreenLayout::screenSizing = screenSizing;
+               swapScreenPositions(layout);
+             }
+           
+          -  ScreenLayout::screenArrangement = screenArrangement;
+          +  ScreenLayout::screenArrangement = arrangement;
+             ScreenLayout::screenRotation = rotationMap[screenRotation];
+             ScreenLayout::screenPosition = touchPositionMap[screenRotation][ScreenLayout::screenPosition];
+           
+          @@ -415,16 +539,7 @@ static void updateScreenLayout()
                touch.minHeight = touch.winHeight;
              }
            
@@ -1305,7 +1845,66 @@ jobs:
            }
            
            static void checkConfigVariables()
-          @@ -534,22 +600,77 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+          @@ -462,6 +577,19 @@ static void updateScreenState()
+             renderGbaScreen = gbaModeEnabled && ScreenLayout::gbaCrop;
+             renderTopScreen = !renderGbaScreen && (!singleScreen || screenSizing <= 1);
+             renderBotScreen = !renderGbaScreen && (!singleScreen || screenSizing == 2);
+          +
+          +  // With the top screen on the TV, this display shows the bottom screen, whatever the swap state
+          +  if (tvMode)
+          +  {
+          +    renderTopScreen = false;
+          +    renderBotScreen = true;
+          +  }
+          +}
+          +
+          +// Whether the touch screen is shown at its widescreen width here, with the picture in the middle
+          +static bool wideTouchScreen()
+          +{
+          +  return Settings::widescreen2D && !tvMode;
+           }
+           
+           static void drawCursor(uint32_t *dst, int x, int y, int dx, int dy, int dw, int dh, int stride, int scale = 1, int size = 2)
+          @@ -488,8 +616,10 @@ static void drawCursor(uint32_t *dst, int x, int y, int dx, int dy, int dw, int
+             }
+           }
+           
+          -static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int dy, int dw, int dh, int stride)
+          +static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int dy, int dw, int dh, int stride, int srcStride = 0)
+           {
+          +  // The source rows are srcStride pixels apart, or sw if that's 0
+          +  if (!srcStride) srcStride = sw;
+             int scaleX = dw / sw;
+             int scaleY = dh / sh;
+           
+          @@ -499,7 +629,7 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+           
+               for (int y = 0; y < sh; ++y)
+               {
+          -      uint32_t *srcRow = src + y * sw;
+          +      uint32_t *srcRow = src + y * srcStride;
+                 uint32_t *dstRow = dst + (dy + y * scaleY) * stride + dx;
+                 uint32_t *newRow = dstRow;
+           
+          @@ -513,7 +643,7 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+                   memcpy(dstRow + cy * stride, dstRow, rowBytes);
+               }
+             }
+          -  else if (dx == 0 && dw == stride)
+          +  else if (dx == 0 && dw == stride && srcStride == sw)
+             {
+               int pixels = dw * dh * sizeof(uint32_t);
+               int offset = dy * stride + dx;
+          @@ -526,7 +656,7 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+           
+               for (int y = 0; y < dh; ++y)
+               {
+          -      int srcY = y * sw;
+          +      int srcY = y * srcStride;
+                 int dstY = (dy + y) * stride + dx;
+           
+                 memcpy(dst + dstY, src + srcY, rowSize);
+          @@ -534,22 +664,170 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
              }
            }
            
@@ -1332,7 +1931,9 @@ jobs:
           +    active = false;
           +    return false;
           +  }
-          +
+           
+          -  static uint32_t buffer[256 * 192 * 8];
+          -  core->gpu.getFrame(buffer, renderGbaScreen);
           +  auto now = std::chrono::steady_clock::now();
           +
           +  if (!active)
@@ -1353,12 +1954,97 @@ jobs:
           +  // so fast-forward stays fast when drawing a frame takes longer than the draw period.
           +  if (++framesSinceDraw < 2 || now - lastDraw < std::max(period, ffDrawCost * 2))
           +    return true;
-           
-          -  static uint32_t buffer[256 * 192 * 8];
-          -  core->gpu.getFrame(buffer, renderGbaScreen);
+          +
           +  lastDraw = now;
           +  framesSinceDraw = 0;
           +  return false;
+          +}
+          +
+          +// Dynamic 3D resolution: after each normal-speed frame that was drawn, let the controller adjust the
+          +// scale from how long the frame took to run. The new scale applies from the next frame.
+          +// Write the game's save to its file once the game has stopped changing it for 2 seconds. Otherwise it's only
+          +// written when content closes, and iOS can end RetroArch without warning (swiped away, or closed while in the
+          +// background), which would lose everything saved in-game since the game was opened.
+          +static void flushSaveWhenIdle()
+          +{
+          +  static const int IDLE_FRAMES = 120;
+          +  static uint32_t lastChanges[2] = {};
+          +  static int idleFrames[2] = {};
+          +  Cartridge *carts[2] = { &core->cartridgeNds, &core->cartridgeGba };
+          +
+          +  for (int i = 0; i < 2; i++)
+          +  {
+          +    uint32_t changes = carts[i]->getSaveChanges();
+          +    if (changes != lastChanges[i])
+          +    {
+          +      lastChanges[i] = changes;
+          +      idleFrames[i] = 0;
+          +    }
+          +    else if (idleFrames[i] < IDLE_FRAMES && ++idleFrames[i] == IDLE_FRAMES && carts[i]->isSaveDirty())
+          +    {
+          +      carts[i]->writeSave();
+          +    }
+          +  }
+          +}
+          +
+          +static void updateDynamicRes(bool drawn, std::chrono::steady_clock::duration runTime)
+          +{
+          +  if (!dynamicResActive() || core->gbaMode)
+          +    return;
+          +
+          +  // Fast-forward frames don't say anything about normal speed, so start measuring again after it
+          +  bool fastForwarding = false;
+          +  if (envCallback(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &fastForwarding) && fastForwarding)
+          +  {
+          +    dynamicRes.restart();
+          +    return;
+          +  }
+          +  if (!drawn)
+          +    return;
+          +
+          +  double frameTime = std::chrono::duration<double, std::micro>(runTime).count();
+          +  double budget = 1000000.0 * 560190.0 / (32.0 * 1024.0 * 1024.0); // one frame at NooDS's rate, about 16.7 ms
+          +  if (dynamicRes.update(frameTime, budget))
+          +  {
+          +    Settings::highRes3D = dynamicRes.scale - 1;
+          +    updateVideoBuffer();
+          +
+          +    char text[64];
+          +    snprintf(text, sizeof(text), "3D resolution: %dx", dynamicRes.scale);
+          +    showMessage(text);
+          +  }
+          +}
+          +
+          +// TV shows the top screen: look for the TV while the option is on, and when its picture is up, show only
+          +// the bottom screen here. Turning the option off hands the TV back to the normal mirrored picture.
+          +static void updateTvMode()
+          +{
+          +  bool wanted = tvOption && !core->gbaMode && screenRotation == 0;
+          +  tvScreenSetEnabled(wanted);
+          +  bool active = wanted && tvScreenIsActive();
+          +
+          +  if (active != tvMode)
+          +  {
+          +    tvMode = active;
+          +    updateScreenLayout();
+          +    updateScreenState();
+          +
+          +    retro_system_av_info info;
+          +    retro_get_system_av_info(&info);
+          +    envCallback(RETRO_ENVIRONMENT_SET_GEOMETRY, &info);
+          +    showMessage(tvMode ? "Top screen on the TV" : "Both screens back on this display");
+          +  }
+          +
+          +  // If iOS keeps mirroring, it needs the TV to connect again to hand it over
+          +  if (wanted && !active)
+          +  {
+          +    if (++tvWaitFrames == 180)
+          +      showMessage("No TV picture? Unplug and replug the TV");
+          +  }
+          +  else
+          +  {
+          +    tvWaitFrames = 0;
+          +  }
           +}
           +
           +static bool renderVideo()
@@ -1372,12 +2058,18 @@ jobs:
           +  int screenW = widescreen ? Gpu2D::WS_WIDTH : 256;
           +
           +  static uint32_t buffer[Gpu2D::WS_WIDTH * 192 * 2 * Gpu3DRenderer::MAX_SCALE * Gpu3DRenderer::MAX_SCALE];
-          +  if (!core->gpu.getFrame(buffer, renderGbaScreen))
+          +  // Skip making the screen that isn't shown, in single screen mode (the TV needs the top one)
+          +  int screens = tvMode ? 3 : ((renderTopScreen ? 1 : 0) | (renderBotScreen ? 2 : 0));
+          +  if (!core->gpu.getFrame(buffer, renderGbaScreen, screens))
           +  {
           +    // No new frame (it was skipped while fast-forwarding), so repeat the last one
           +    videoCallback(canDupe ? nullptr : videoBuffer.data(), width, height, width * 4);
           +    return false;
           +  }
+          +
+          +  // Send the top screen to the TV, at the width it was drawn, scaled smoothly to fit it
+          +  if (tvMode)
+          +    tvScreenShow(&buffer[0], screenW * scale, 192 * scale, screenW * scale, true);
            
              if (renderGbaScreen)
              {
@@ -1392,7 +2084,7 @@ jobs:
                  width
                );
              }
-          @@ -558,9 +679,9 @@ static void renderVideo()
+          @@ -558,35 +836,52 @@ static void renderVideo()
              {
                copyScreen(
                  &buffer[0], videoBuffer.data(),
@@ -1405,19 +2097,22 @@ jobs:
                  width
                );
              }
-          @@ -568,25 +689,40 @@ static void renderVideo()
+           
              if (renderBotScreen)
              {
+          +    // With the top screen on the TV, only the normal-shaped middle of a widescreen bottom screen is shown
+          +    int margin = (widescreen && tvMode) ? Gpu2D::WS_MARGIN : 0;
                copyScreen(
           -      &buffer[(256 * 192) << (shift * 2)], videoBuffer.data(),
           -      256 << shift, 192 << shift,
           -      layout.botX << shift, layout.botY << shift,
           -      layout.botWidth << shift, layout.botHeight << shift,
-          +      &buffer[screenW * 192 * scale * scale], videoBuffer.data(),
-          +      screenW * scale, 192 * scale,
+          -      width
+          +      &buffer[screenW * 192 * scale * scale + margin * scale], videoBuffer.data(),
+          +      (screenW - margin * 2) * scale, 192 * scale,
           +      layout.botX * scale, layout.botY * scale,
           +      layout.botWidth * scale, layout.botHeight * scale,
-                 width
+          +      width, screenW * scale
                );
            
                if (showTouchCursor && cursorVisible)
@@ -1428,7 +2123,7 @@ jobs:
           -        layout.botWidth << shift, layout.botHeight << shift,
           -        layout.minWidth << shift, (layout.botWidth / 256) << shift
           -      );
-          +      if (widescreen)
+          +      if (widescreen && !tvMode)
           +      {
           +        // The touch screen is shown at its normal shape in the middle of the wider screen
           +        int k = layout.botHeight / 192;
@@ -1456,7 +2151,7 @@ jobs:
            }
            
            static void renderAudio()
-          @@ -720,8 +856,8 @@ void retro_get_system_av_info(retro_system_av_info* info)
+          @@ -720,8 +1015,8 @@ void retro_get_system_av_info(retro_system_av_info* info)
              info->geometry.base_width = layout.minWidth;
              info->geometry.base_height = layout.minHeight;
            
@@ -1467,7 +2162,7 @@ jobs:
              info->geometry.aspect_ratio = (float)touch.minWidth / (float)touch.minHeight;
            
              info->timing.fps = 32.0f * 1024.0f * 1024.0f / 560190.0f;
-          @@ -793,6 +929,9 @@ void retro_init(void)
+          @@ -793,6 +1088,9 @@ void retro_init(void)
              enum retro_pixel_format xrgb888 = RETRO_PIXEL_FORMAT_XRGB8888;
              envCallback(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &xrgb888);
            
@@ -1477,36 +2172,23 @@ jobs:
              micInterface.interface_version = RETRO_MICROPHONE_INTERFACE_VERSION;
              micAvailable = envCallback(RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE, &micInterface);
            
-          @@ -892,6 +1031,22 @@ void retro_run(void)
-                 core->input.releaseKey(i);
-             }
+          @@ -855,6 +1153,9 @@ bool retro_load_game(const struct retro_game_info* info)
            
-          +  // L3 flips the 3D resolution between the High Resolution 3D option and the toggle scale
-          +  // The frame being drawn finishes at its old scale, and the next one uses the new scale
-          +  bool resPressed = toggleScale3D && !core->gbaMode && getButtonState(RETRO_DEVICE_ID_JOYPAD_L3);
-          +  if (resPressed && !togglePressed)
-          +  {
-          +    toggleActive = !toggleActive;
-          +    int scale = toggleActive ? toggleScale3D : mainScale3D;
-          +    Settings::highRes3D = scale - 1;
-          +    updateVideoBuffer();
+           void retro_unload_game(void)
+           {
+          +  tvScreenSetEnabled(false);
+          +  tvMode = false;
           +
-          +    char text[64];
-          +    snprintf(text, sizeof(text), "3D resolution: %dx", scale);
-          +    showMessage(text);
-          +  }
-          +  togglePressed = resPressed;
-          +
-             if (micInputMode != "Silence")
+             if (core)
              {
-               bool micPressed = getButtonState(RETRO_DEVICE_ID_JOYPAD_L2);
-          @@ -958,6 +1113,14 @@ void retro_run(void)
+               core->cartridgeNds.writeSave();
+          @@ -958,6 +1259,14 @@ void retro_run(void)
                  bool inScreenX = newX >= touch.botX && newX <= touch.botX + touch.botWidth;
                  bool inScreenY = newY >= touch.botY && newY <= touch.botY + touch.botHeight;
            
           +      // In widescreen cheat mode, only the normal-shaped middle of the wider screen is the touch screen
           +      int wsTouchX = 0;
-          +      if (Settings::widescreen2D && touch.botWidth > 0)
+          +      if (wideTouchScreen() && touch.botWidth > 0)
           +      {
           +        wsTouchX = (newX - touch.botX) * Gpu2D::WS_WIDTH / touch.botWidth - Gpu2D::WS_MARGIN;
           +        inScreenX = inScreenX && wsTouchX >= 0 && wsTouchX <= 256;
@@ -1515,12 +2197,12 @@ jobs:
                  if (inScreenX && inScreenY)
                  {
                    touchScreen |= inputStateCallback(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT);
-          @@ -969,14 +1132,14 @@ void retro_run(void)
+          @@ -969,14 +1278,14 @@ void retro_run(void)
                    lastMouseX = newX;
                    lastMouseY = newY;
            
           -        pointerX = touch.getTouchX(newX, newY);
-          +        pointerX = Settings::widescreen2D ? wsTouchX : touch.getTouchX(newX, newY);
+          +        pointerX = wideTouchScreen() ? wsTouchX : touch.getTouchX(newX, newY);
                    pointerY = touch.getTouchY(newX, newY);
                  }
                }
@@ -1528,35 +2210,41 @@ jobs:
                if (touchMode == "Joystick" || touchMode == "Auto")
                {
           -      auto speedX = (touch.botWidth / 40.0);
-          +      auto speedX = ((Settings::widescreen2D ? touch.botWidth * 256 / Gpu2D::WS_WIDTH : touch.botWidth) / 40.0);
+          +      auto speedX = ((wideTouchScreen() ? touch.botWidth * 256 / Gpu2D::WS_WIDTH : touch.botWidth) / 40.0);
                  auto speedY = (touch.botHeight / 40.0);
            
                  float moveX = getAxisState(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
-          @@ -1004,7 +1167,7 @@ void retro_run(void)
+          @@ -1004,7 +1313,7 @@ void retro_run(void)
                  cursorMovedAt = std::chrono::steady_clock::now();
                }
            
           -    touchX = clampValue(pointerX, 0, layout.botWidth);
-          +    touchX = clampValue(pointerX, 0, Settings::widescreen2D ? 256 : layout.botWidth);
+          +    touchX = clampValue(pointerX, 0, wideTouchScreen() ? 256 : layout.botWidth);
                touchY = clampValue(pointerY, 0, layout.botHeight);
            
                if (touchScreen)
-          @@ -1021,9 +1184,13 @@ void retro_run(void)
+          @@ -1021,10 +1330,19 @@ void retro_run(void)
                }
              }
            
+          +  updateTvMode();
+          +
           +  core->gpu.setSkipNextFrame(ffShouldSkipNextFrame());
           +  auto runStart = std::chrono::steady_clock::now();
              core->runCore();
           +  auto runTime = std::chrono::steady_clock::now() - runStart;
            
           -  renderVideo();
-          +  if (renderVideo())
+          +  bool drawn = renderVideo();
+          +  if (drawn)
           +    ffDrawCost = (ffDrawCost * 3 + runTime) / 4;
+          +  updateDynamicRes(drawn, runTime);
              renderAudio();
+          +  flushSaveWhenIdle();
            }
            
-          @@ -1095,18 +1262,29 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code)
+           void retro_set_controller_port_device(unsigned port, unsigned device)
+          @@ -1095,18 +1413,29 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code)
            {
              ARCheat cheat;
            
@@ -1593,35 +2281,414 @@ jobs:
              core->actionReplay.cheats.push_back(cheat);
            }
            
+          diff --git a/src/libretro/tv_screen.h b/src/libretro/tv_screen.h
+          new file mode 100644
+          index 0000000..8da9e84
+          --- /dev/null
+          +++ b/src/libretro/tv_screen.h
+          @@ -0,0 +1,43 @@
+          +/*
+          +    Copyright 2019-2025 Hydr8gon
+          +
+          +    This file is part of NooDS.
+          +
+          +    NooDS is free software: you can redistribute it and/or modify it
+          +    under the terms of the GNU General Public License as published by
+          +    the Free Software Foundation, either version 3 of the License, or
+          +    (at your option) any later version.
+          +
+          +    NooDS is distributed in the hope that it will be useful, but
+          +    WITHOUT ANY WARRANTY; without even the implied warranty of
+          +    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+          +    General Public License for more details.
+          +
+          +    You should have received a copy of the GNU General Public License
+          +    along with NooDS. If not, see <https://www.gnu.org/licenses/>.
+          +*/
+          +
+          +#pragma once
+          +
+          +#include <cstdint>
+          +
+          +// Experimental: show the top screen on a TV connected to an iPhone, while the frontend shows the
+          +// bottom screen on the phone. Only built for iOS; elsewhere these do nothing.
+          +#ifdef NOODS_TV_SCREEN
+          +
+          +// Start or stop looking for the TV; stopping removes the picture so iOS can mirror the phone again
+          +void tvScreenSetEnabled(bool enabled);
+          +
+          +// Check if there's a window on the TV to draw the top screen into
+          +bool tvScreenIsActive();
+          +
+          +// Show a frame on the TV, in the frontend's XRGB8888 format; stride is in pixels
+          +void tvScreenShow(const uint32_t *pixels, int width, int height, int stride, bool smooth);
+          +
+          +#else
+          +
+          +inline void tvScreenSetEnabled(bool) {}
+          +inline bool tvScreenIsActive() { return false; }
+          +inline void tvScreenShow(const uint32_t*, int, int, int, bool) {}
+          +
+          +#endif
+          diff --git a/src/libretro/tv_screen_ios.mm b/src/libretro/tv_screen_ios.mm
+          new file mode 100644
+          index 0000000..32d3945
+          --- /dev/null
+          +++ b/src/libretro/tv_screen_ios.mm
+          @@ -0,0 +1,186 @@
+          +/*
+          +    Copyright 2019-2025 Hydr8gon
+          +
+          +    This file is part of NooDS.
+          +
+          +    NooDS is free software: you can redistribute it and/or modify it
+          +    under the terms of the GNU General Public License as published by
+          +    the Free Software Foundation, either version 3 of the License, or
+          +    (at your option) any later version.
+          +
+          +    NooDS is distributed in the hope that it will be useful, but
+          +    WITHOUT ANY WARRANTY; without even the implied warranty of
+          +    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+          +    General Public License for more details.
+          +
+          +    You should have received a copy of the GNU General Public License
+          +    along with NooDS. If not, see <https://www.gnu.org/licenses/>.
+          +*/
+          +
+          +// Experimental: show the top screen on a TV connected to an iPhone, while the frontend shows the
+          +// bottom screen on the phone. iOS mirrors the phone on the TV unless the app gives the TV a scene of
+          +// its own, and RetroArch doesn't. So this adds the scene setup method to the app delegate, which lets
+          +// iOS hand over the TV the next time it connects, and also takes any TV scene that connects or is
+          +// already there. The top screen is then drawn into a window on that scene.
+          +// Everything here runs on the main thread, where RetroArch runs the core on iOS.
+          +
+          +#import <UIKit/UIKit.h>
+          +#import <QuartzCore/QuartzCore.h>
+          +#import <objc/runtime.h>
+          +#include "tv_screen.h"
+          +
+          +static bool enabled = false;
+          +static bool started = false;
+          +static UIWindow *tvWindow = nil;
+          +static CGColorSpaceRef colorSpace = nullptr;
+          +
+          +static void detachWindow() {
+          +    // Take the window off the TV
+          +    if (tvWindow) {
+          +        tvWindow.hidden = YES;
+          +        tvWindow.rootViewController = nil;
+          +        tvWindow = nil;
+          +    }
+          +}
+          +
+          +API_AVAILABLE(ios(16.0))
+          +static bool isTvRole(UISceneSessionRole role) {
+          +    // Check for the role iOS gives the scene of an external display (the older one is deprecated)
+          +    if ([role isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive])
+          +        return true;
+          +#pragma clang diagnostic push
+          +#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+          +    return [role isEqualToString:UIWindowSceneSessionRoleExternalDisplay];
+          +#pragma clang diagnostic pop
+          +}
+          +
+          +API_AVAILABLE(ios(16.0))
+          +static void attachWindow(UIWindowScene *scene) {
+          +    // Put a black window on the TV's scene; frames are drawn straight into its view's layer
+          +    if (!enabled || (tvWindow && tvWindow.windowScene == scene))
+          +        return;
+          +
+          +    detachWindow();
+          +    UIViewController *controller = [[UIViewController alloc] init];
+          +    controller.view.backgroundColor = UIColor.blackColor;
+          +    controller.view.layer.contentsGravity = kCAGravityResizeAspect;
+          +
+          +    tvWindow = [[UIWindow alloc] initWithWindowScene:scene];
+          +    tvWindow.backgroundColor = UIColor.blackColor;
+          +    tvWindow.rootViewController = controller;
+          +    tvWindow.hidden = NO;
+          +}
+          +
+          +API_AVAILABLE(ios(16.0))
+          +static void checkScene(id object) {
+          +    // Use a scene if it's on an external display
+          +    if ([object isKindOfClass:[UIWindowScene class]]) {
+          +        UIWindowScene *scene = (UIWindowScene*)object;
+          +        if (isTvRole(scene.session.role))
+          +            attachWindow(scene);
+          +    }
+          +}
+          +
+          +API_AVAILABLE(ios(16.0))
+          +@interface NooDSTVSceneDelegate: UIResponder <UIWindowSceneDelegate>
+          +@end
+          +
+          +@implementation NooDSTVSceneDelegate
+          +
+          +- (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)options {
+          +    checkScene(scene);
+          +}
+          +
+          +- (void)sceneDidDisconnect:(UIScene*)scene {
+          +    if (tvWindow && tvWindow.windowScene == scene)
+          +        detachWindow();
+          +}
+          +
+          +@end
+          +
+          +API_AVAILABLE(ios(16.0))
+          +static UISceneConfiguration *configurationForSession(id self, SEL cmd, UIApplication *application,
+          +        UISceneSession *session, UISceneConnectionOptions *options) {
+          +    // Give the TV's scene the delegate above; other scenes get a plain configuration, as without this method
+          +    UISceneConfiguration *configuration = [[UISceneConfiguration alloc] initWithName:nil sessionRole:session.role];
+          +    if (enabled && isTvRole(session.role))
+          +        configuration.delegateClass = [NooDSTVSceneDelegate class];
+          +    return configuration;
+          +}
+          +
+          +API_AVAILABLE(ios(16.0))
+          +static void addSceneConfiguration() {
+          +    // Add the scene setup method to the app delegate, unless it already has one
+          +    id<UIApplicationDelegate> delegate = UIApplication.sharedApplication.delegate;
+          +    SEL selector = @selector(application:configurationForConnectingSceneSession:options:);
+          +    if (delegate && ![delegate respondsToSelector:selector])
+          +        class_addMethod(object_getClass(delegate), selector, (IMP)configurationForSession, "@@:@@@");
+          +}
+          +
+          +void tvScreenSetEnabled(bool on) {
+          +    if (on == enabled || ![NSThread isMainThread])
+          +        return;
+          +
+          +    if (@available(iOS 16.0, *)) {
+          +        enabled = on;
+          +        if (on) {
+          +            if (!started) {
+          +                // Ask for a scene when a display connects, and follow TV scenes coming and going
+          +                started = true;
+          +                addSceneConfiguration();
+          +                NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+          +                [center addObserverForName:UISceneWillConnectNotification object:nil queue:nil
+          +                    usingBlock:^(NSNotification *note) { checkScene(note.object); }];
+          +                [center addObserverForName:UISceneDidDisconnectNotification object:nil queue:nil
+          +                    usingBlock:^(NSNotification *note) {
+          +                        if (tvWindow && tvWindow.windowScene == note.object)
+          +                            detachWindow();
+          +                    }];
+          +            }
+          +
+          +            // Use a TV scene that's already there
+          +            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes)
+          +                checkScene(scene);
+          +        }
+          +        else if (tvWindow) {
+          +            // Give the TV back: remove the window and close its scene, so iOS can mirror the phone again
+          +            UISceneSession *session = tvWindow.windowScene.session;
+          +            detachWindow();
+          +            if (session)
+          +                [UIApplication.sharedApplication requestSceneSessionDestruction:session options:nil errorHandler:nil];
+          +        }
+          +    }
+          +}
+          +
+          +bool tvScreenIsActive() {
+          +    return tvWindow != nil;
+          +}
+          +
+          +void tvScreenShow(const uint32_t *pixels, int width, int height, int stride, bool smooth) {
+          +    if (!tvWindow || width <= 0 || height <= 0 || ![NSThread isMainThread])
+          +        return;
+          +
+          +    // Copy the frame into an image, since the core reuses its buffer
+          +    if (!colorSpace)
+          +        colorSpace = CGColorSpaceCreateDeviceRGB();
+          +    CFDataRef data = CFDataCreate(nullptr, (const UInt8*)pixels, (CFIndex)stride * height * 4);
+          +    if (!data) return;
+          +    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+          +    CFRelease(data);
+          +    if (!provider) return;
+          +    CGImageRef image = CGImageCreate(width, height, 8, 32, (size_t)stride * 4, colorSpace,
+          +        (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst), provider, nullptr, false,
+          +        kCGRenderingIntentDefault);
+          +    CGDataProviderRelease(provider);
+          +    if (!image) return;
+          +
+          +    // Swap it in without an animation; Core Animation scales it to fit the TV
+          +    CALayer *layer = tvWindow.rootViewController.view.layer;
+          +    [CATransaction begin];
+          +    [CATransaction setDisableActions:YES];
+          +    layer.contents = (__bridge id)image;
+          +    layer.magnificationFilter = smooth ? kCAFilterLinear : kCAFilterNearest;
+          +    layer.minificationFilter = kCAFilterLinear;
+          +    [CATransaction commit];
+          +    CGImageRelease(image);
+          +}
           diff --git a/src/settings.cpp b/src/settings.cpp
-          index a1c52e9..ca749d0 100644
+          index a1c52e9..f2bdce4 100644
           --- a/src/settings.cpp
           +++ b/src/settings.cpp
-          @@ -27,6 +27,7 @@ int Settings::frameskip = 0;
+          @@ -27,6 +27,8 @@ int Settings::frameskip = 0;
            int Settings::threaded2D = 1;
            int Settings::threaded3D = 1;
            int Settings::highRes3D = 0;
           +int Settings::widescreen2D = 0;
+          +int Settings::audioInterpolation = 0;
            int Settings::screenGhost = 0;
            int Settings::emulateAudio = 1;
            int Settings::audio16Bit = 1;
           diff --git a/src/settings.h b/src/settings.h
-          index f3e67a2..59457c8 100644
+          index f3e67a2..dd59bce 100644
           --- a/src/settings.h
           +++ b/src/settings.h
-          @@ -40,6 +40,7 @@ public:
+          @@ -40,6 +40,8 @@ public:
                static int threaded2D;
                static int threaded3D;
                static int highRes3D;
           +    static int widescreen2D;
+          +    static int audioInterpolation;
                static int screenGhost;
                static int emulateAudio;
                static int audio16Bit;
+          diff --git a/src/spu.cpp b/src/spu.cpp
+          index 21370c3..bf5b1d0 100644
+          --- a/src/spu.cpp
+          +++ b/src/spu.cpp
+          @@ -480,6 +480,15 @@ void Spu::runSample() {
+                       break;
+                   }
+           
+          +        // Smooth between samples if enabled, based on how far the timer is through the current sample
+          +        // Pulse and noise channels are left alone, since smoothing only muffles them
+          +        if (Settings::audioInterpolation && format != 3) {
+          +            interpHist[i][3] = data;
+          +            uint32_t period = 0x10000 - soundTmr[i];
+          +            uint32_t frac = ((uint32_t)(uint16_t)(soundTimers[i] - soundTmr[i]) << 16) / period;
+          +            data = interpolate(i, frac);
+          +        }
+          +
+                   // Increment the timer for the length of a sample
+                   // The SPU runs at 16756991Hz with a sample rate of 32768Hz
+                   // 16756991 / 32768 = ~512 cycles per sample
+          @@ -573,6 +582,20 @@ void Spu::runSample() {
+                               break;
+                           }
+                       }
+          +
+          +            // Add the new current sample to the history used for smoothing
+          +            if (Settings::audioInterpolation && format != 3) {
+          +                int32_t *hist = interpHist[i];
+          +                hist[0] = hist[1];
+          +                hist[1] = hist[2];
+          +                hist[2] = hist[3];
+          +                if (format == 0) // PCM8
+          +                    hist[3] = (int8_t)core->memory.read<uint8_t>(1, soundCurrent[i]) << 8;
+          +                else if (format == 1) // PCM16
+          +                    hist[3] = (int16_t)core->memory.read<uint16_t>(1, soundCurrent[i]);
+          +                else // ADPCM
+          +                    hist[3] = adpcmValue[i];
+          +            }
+                   }
+           
+                   // Apply the volume divider
+          @@ -720,11 +743,32 @@ void Spu::pushSample(int16_t sampleLeft, int16_t sampleRight) {
+               bufferPointer = 0;
+           }
+           
+          +int32_t Spu::interpolate(int channel, uint32_t frac) {
+          +    // Smooth between two samples of a channel's history, given a 16-bit fraction of the way through
+          +    // the current sample. Linear goes from the previous sample to the current one; cubic also needs the
+          +    // sample after the pair it smooths between, so it runs one sample further behind (about 0.1 ms)
+          +    int32_t *hist = interpHist[channel];
+          +    if (Settings::audioInterpolation == 1) { // Cubic (Catmull-Rom)
+          +        float t = frac / 65536.0f;
+          +        float a = (-hist[0] + 3.0f * hist[1] - 3.0f * hist[2] + hist[3]) * 0.5f;
+          +        float b = (2.0f * hist[0] - 5.0f * hist[1] + 4.0f * hist[2] - hist[3]) * 0.5f;
+          +        float c = (hist[2] - hist[0]) * 0.5f;
+          +        float value = ((a * t + b) * t + c) * t + hist[1];
+          +        return std::min(std::max((int32_t)value, -0x8000), 0x7FFF);
+          +    }
+          +    else { // Linear
+          +        return hist[2] + (int32_t)(((int64_t)(hist[3] - hist[2]) * frac) >> 16);
+          +    }
+          +}
+          +
+           void Spu::startChannel(int channel) {
+               // Reload the channel's internal registers
+               soundCurrent[channel] = soundSad[channel];
+               soundTimers[channel] = soundTmr[channel];
+           
+          +    // Start smoothing from silence, so the old sound doesn't bleed into the new one
+          +    memset(interpHist[channel], 0, sizeof(interpHist[channel]));
+          +
+               switch ((soundCnt[channel] & 0x60000000) >> 29) { // Format
+               case 2: { // ADPCM
+                   // Read the ADPCM header
+          diff --git a/src/spu.h b/src/spu.h
+          index b441dad..b2191ce 100644
+          --- a/src/spu.h
+          +++ b/src/spu.h
+          @@ -137,6 +137,10 @@ private:
+               uint32_t sndCapDad[2] = {};
+               uint16_t sndCapLen[2] = {};
+           
+          +    // Audio smoothing (an enhancement; the DS plays each sample as is): the last few samples of each channel
+          +    int32_t interpHist[16][4] = {};
+          +    int32_t interpolate(int channel, uint32_t frac);
+          +
+               void pushSample(int16_t sampleLeft, int16_t sampleRight);
+               void startChannel(int channel);
+           };
+          diff --git a/src/thread_qos.h b/src/thread_qos.h
+          new file mode 100644
+          index 0000000..68bc26e
+          --- /dev/null
+          +++ b/src/thread_qos.h
+          @@ -0,0 +1,34 @@
+          +/*
+          +    Copyright 2019-2025 Hydr8gon
+          +
+          +    This file is part of NooDS.
+          +
+          +    NooDS is free software: you can redistribute it and/or modify it
+          +    under the terms of the GNU General Public License as published by
+          +    the Free Software Foundation, either version 3 of the License, or
+          +    (at your option) any later version.
+          +
+          +    NooDS is distributed in the hope that it will be useful, but
+          +    WITHOUT ANY WARRANTY; without even the implied warranty of
+          +    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+          +    General Public License for more details.
+          +
+          +    You should have received a copy of the GNU General Public License
+          +    along with NooDS. If not, see <https://www.gnu.org/licenses/>.
+          +*/
+          +
+          +#pragma once
+          +
+          +#ifdef __APPLE__
+          +#include <pthread.h>
+          +#include <pthread/qos.h>
+          +#endif
+          +
+          +// Give a helper thread the same priority as the thread that waits on it
+          +// On Apple systems, new threads get the default QoS class while the emulation thread usually runs at
+          +// user-interactive, so the helpers would be scheduled behind it and more often on efficiency cores
+          +inline void raiseThreadQos() {
+          +#ifdef __APPLE__
+          +    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+          +#endif
+          +}
           PATCH
           git -C noods-src apply --ignore-whitespace --verbose "$PWD/noods.patch"
           grep -q noods_ffFrameskip noods-src/src/libretro/libretro.cpp
           grep -q noods_widescreen noods-src/src/libretro/libretro.cpp
-          grep -q noods_resToggle noods-src/src/libretro/libretro.cpp
+          grep -q noods_dynamicRes noods-src/src/libretro/libretro.cpp
+          grep -q noods_audioSmoothing noods-src/src/libretro/libretro.cpp
+          test -f noods-src/src/libretro/dynamic_res.h
+          test -f noods-src/src/thread_qos.h
+          grep -q raiseThreadQos noods-src/src/gpu_3d_renderer.cpp
+          grep -q flushSaveWhenIdle noods-src/src/libretro/libretro.cpp
+          test -f noods-src/src/libretro/tv_screen_ios.mm
+          grep -q NOODS_TV_SCREEN noods-src/Makefile.libretro
 
       - name: Build the core for iOS (arm64)
         shell: bash
@@ -1630,13 +2697,26 @@ jobs:
           xcodebuild -version
           # Upstream targets iOS 8.0; current Xcode wants 12.0+ (RetroArch itself needs 12.0)
           sed -i '' -E 's/-miphoneos-version-min=[0-9.]+/-miphoneos-version-min=12.0/g' Makefile.libretro
-          make -f Makefile.libretro platform=ios-arm64 -j"$(sysctl -n hw.ncpu)"
+          # If the experimental TV mode doesn't build, build everything else without it
+          TV=1
+          if ! make -f Makefile.libretro platform=ios-arm64 -j"$(sysctl -n hw.ncpu)"; then
+            echo "::warning::TV Shows Top Screen didn't build, so this core is built without it"
+            TV=0
+            make -f Makefile.libretro clean
+            make -f Makefile.libretro platform=ios-arm64 NOODS_NO_TV=1 -j"$(sysctl -n hw.ncpu)"
+          fi
+          echo "TV_BUILT=$TV" >> "$GITHUB_ENV"
           vtool -show-build noods_libretro_ios.dylib > build-version.txt
           cat build-version.txt
           grep -q IOS build-version.txt || { echo "::error::not an iOS binary"; exit 1; }
           grep -aq noods_ffFrameskip noods_libretro_ios.dylib || { echo "::error::patch missing from binary"; exit 1; }
           grep -aq noods_widescreen noods_libretro_ios.dylib || { echo "::error::widescreen option missing from binary"; exit 1; }
-          grep -aq noods_resToggle noods_libretro_ios.dylib || { echo "::error::resolution toggle missing from binary"; exit 1; }
+          grep -aq noods_dynamicRes noods_libretro_ios.dylib || { echo "::error::dynamic resolution missing from binary"; exit 1; }
+          grep -aq noods_audioSmoothing noods_libretro_ios.dylib || { echo "::error::audio smoothing missing from binary"; exit 1; }
+          grep -aq pthread_set_qos_class_self_np noods_libretro_ios.dylib || { echo "::error::thread priority missing from binary"; exit 1; }
+          if [ "$TV" = 1 ]; then
+            grep -aq noods_tvTopScreen noods_libretro_ios.dylib || { echo "::error::TV option missing from binary"; exit 1; }
+          fi
 
       - name: Package the core as a RetroArch framework
         shell: bash
@@ -1686,11 +2766,18 @@ jobs:
           APP="${APPS[0]}"
           [ -d "$APP" ] || { echo "::error::no app inside this IPA"; exit 1; }
           CORE="$APP/Frameworks/noods.libretro.framework"
-          [ -f "$CORE/noods.libretro" ] || { echo "::error::no NooDS core in this IPA"; exit 1; }
-          cp noods.libretro.framework/noods.libretro "$CORE/noods.libretro"
-          rm -f "$CORE/noods.libretro.sig"
-          rm -rf "$CORE/_CodeSignature"
-          codesign --force --sign - "$CORE"
+          if [ -f "$CORE/noods.libretro" ]; then
+            cp noods.libretro.framework/noods.libretro "$CORE/noods.libretro"
+            rm -f "$CORE/noods.libretro.sig"
+            rm -rf "$CORE/_CodeSignature"
+            codesign --force --sign - "$CORE"
+          else
+            # Not expected, but if this IPA doesn't come with NooDS, add the whole framework
+            echo "::warning::no NooDS core in this IPA, so adding it"
+            mkdir -p "$APP/Frameworks"
+            rm -rf "$CORE"
+            cp -R noods.libretro.framework "$CORE"
+          fi
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
           OUT="RetroArch-$CHANNEL-noods-highres.ipa"
@@ -1703,7 +2790,12 @@ jobs:
             echo
             echo "1. Download **$OUT** from Artifacts below."
             echo "2. Back up your saves, then install it the same way as before."
-            echo "3. In NooDS: Quick Menu > Core Options > High Resolution 3D (up to 6x), Fast-Forward Frameskip, Widescreen Cheat Mode (use it with a widescreen cheat), and L3 Toggles 3D Resolution To."
+            echo "3. In NooDS: Quick Menu > Core Options > High Resolution 3D (up to 6x), Dynamic 3D Resolution, Fast-Forward Frameskip, Widescreen Cheat Mode (use it with a widescreen cheat), and Audio Smoothing."
+            if [ "$TV_BUILT" = 1 ]; then
+              echo "4. TV Shows Top Screen (experimental) is in Core Options. If the TV keeps mirroring the phone, unplug the TV and plug it back in. Turn it off to go back to the normal picture."
+            else
+              echo "4. **TV Shows Top Screen didn't build, so it's not in this core.** Everything else is."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the IPA
