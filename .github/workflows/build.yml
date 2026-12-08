@@ -1,5 +1,5 @@
 # Builds the NooDS core for iOS with a patch and puts it into the official
-# RetroArch nightly IPA (or the 1.22.2 stable IPA if you pick it), ready to
+# RetroArch 1.22.2 stable IPA (or the nightly IPA if you pick it), ready to
 # install. No Mac needed: this runs on GitHub's free Mac machines (free on
 # public repos).
 #
@@ -88,9 +88,9 @@ on:
         description: "RetroArch IPA to put the core in"
         type: choice
         options:
-          - nightly
           - stable
-        default: nightly
+          - nightly
+        default: stable
 
 permissions:
   contents: read
@@ -98,7 +98,7 @@ permissions:
 env:
   # jonian/libretro-noods commit the patch was made and tested against
   NOODS_COMMIT: 9a2665306927ede64f4b5c109df79f4015607dbc
-  CHANNEL: ${{ inputs.retroarch || 'nightly' }}
+  CHANNEL: ${{ inputs.retroarch || 'stable' }}
 
 jobs:
   build:
